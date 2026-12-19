@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128" role="img" aria-label="Tick · 环勾">
+  <title>Tick · 环勾</title>
+  <defs>
+    <linearGradient id="orbit" gradientUnits="userSpaceOnUse" x1="87" y1="19" x2="54" y2="120">
+      <stop stop-color="#33d3f5"/><stop offset=".48" stop-color="#1a98fc"/><stop offset="1" stop-color="#335ded"/>
+    </linearGradient>
+    <linearGradient id="tick" gradientUnits="userSpaceOnUse" x1="58" y1="81" x2="111" y2="25">
+      <stop stop-color="#3656ec"/><stop offset="1" stop-color="#369bff"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="url(#orbit)" stroke-width="16" d="M111 65A48 48 0 1 1 84 21.84"/>
+    <path stroke="url(#tick)" stroke-width="16" d="M42 64L59 81L112 27"/>
+  </g>
+</svg>

@@ -1,0 +1,425 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+// Keep the on-disk field names, local calendar dates and empty-string sentinels
+// used by the first desktop release. No DateTime/UTC conversion on import.
+public sealed class Db
+{
+    public int version = 1;
+    public List<Project> projects = new List<Project>();
+    public List<Todo> tasks = new List<Todo>();
+    public Dictionary<string, string> notes = new Dictionary<string, string>();
+
+    internal Db Snapshot()
+    {
+        var copy = (Db)MemberwiseClone();
+        copy.projects = projects.ConvertAll(p => p.Copy());
+        copy.tasks = tasks.ConvertAll(t => t.Copy());
+        copy.notes = new Dictionary<string, string>(notes);
+        return copy;
+    }
+}
+
+public sealed class Project
+{
+    public string id = Guid.NewGuid().ToString("N"), name = "";
+    public int color;
+    public bool sample;
+    internal Project Copy() { return (Project)MemberwiseClone(); }
+}
+
+public sealed class Todo
+{
+    public string id = Guid.NewGuid().ToString("N"), name = "", p = "", prev = "";
+    public string plan, due = "", done = "", created;
+    public bool star;
+    public List<LogItem> logs = new List<LogItem>();
+    // One task remains one row. A completed day is recorded independently of
+    // done, which is the transient status displayed in the current task list.
+    public string dailyFrom = "", dailyUntil = "";
+    public List<string> dailyDone = new List<string>();
+    public List<DailyRange> dailyRanges = new List<DailyRange>();
+
+    public Todo() { plan = created = DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); }
+    internal Todo Copy()
+    {
+        var copy = (Todo)MemberwiseClone();
+        copy.logs = logs.ConvertAll(l => l.Copy());
+        copy.dailyDone = new List<string>(dailyDone);
+        copy.dailyRanges = new List<DailyRange>(dailyRanges);
+        return copy;
+    }
+}
+
+// Inclusive local calendar dates for previous runs, including missed days.
+// Value type so snapshots never share mutable history with the UI.
+public struct DailyRange
+{
+    public string from, until;
+}
+
+public sealed class LogItem
+{
+    public string id = Guid.NewGuid().ToString("N"), text = "";
+    public string date = DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    internal LogItem Copy() { return (LogItem)MemberwiseClone(); }
+}
+
+public sealed class Store : IDisposable
+{
+    const int MaxChars = 33554432;
+    static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+    readonly string root, current, previous, backups;
+    readonly object gate = new object();
+    readonly Queue<Db> pending = new Queue<Db>();
+    bool running, closed;
+    string lastError;
+    public bool Recovered { get; private set; }
+    public string LastError { get { lock (gate) return lastError; } }
+
+    public Store(string root)
+    {
+        this.root = Path.GetFullPath(root);
+        current = Path.Combine(this.root, "tasks.json");
+        previous = Path.Combine(this.root, "tasks.previous.json");
+        backups = Path.Combine(this.root, "backups");
+    }
+
+    static void Require(bool ok, string message)
+    {
+        if (!ok) throw new InvalidDataException(message);
+    }
+
+    static void Unique(HashSet<string> ids, string id)
+    {
+        Require(id != null && id.Length >= 4 && id.Length <= 42 && ids.Add(id), "项目、任务或进展记录的编号缺失或重复。");
+        foreach (char c in id)
+            Require((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'), "项目或任务编号包含无效字符。");
+    }
+
+    static void Date(HashSet<string> dates, string value)
+    {
+        if (!dates.Add(value)) return;
+        DateTime result;
+        Require(DateTime.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture,
+            DateTimeStyles.None, out result), "记录中有无效日期。");
+    }
+
+    static void Validate(Db data)
+    {
+        Require(data != null && data.version == 1 && data.notes != null && data.tasks != null
+            && data.projects != null, "Tick 数据格式不正确。");
+        var ids = new HashSet<string>();
+        var dates = new HashSet<string>();
+        foreach (Project p in data.projects)
+        {
+            Require(p != null && !String.IsNullOrWhiteSpace(p.name) && p.color >= 0 && p.color < 6, "项目名称或颜色无效。");
+            Unique(ids, p.id);
+        }
+        var projectIds = new HashSet<string>(ids) { "" };
+        var tasks = new Dictionary<string, Todo>(data.tasks.Count);
+        foreach (Todo t in data.tasks)
+        {
+            Require(t != null && !String.IsNullOrWhiteSpace(t.name) && projectIds.Contains(t.p)
+                && t.prev != null && t.logs != null, "任务名称或所属项目无效。");
+            Unique(ids, t.id);
+            tasks.Add(t.id, t);
+            Date(dates, t.plan);
+            Date(dates, t.created);
+            if (t.done != "") Date(dates, t.done);
+            if (t.due != "") Date(dates, t.due);
+            Require(t.dailyDone != null && t.dailyRanges != null, "每日任务记录无效。");
+            if (t.dailyFrom != "") Date(dates, t.dailyFrom);
+            if (t.dailyUntil != "")
+            {
+                Date(dates, t.dailyUntil);
+                Require(t.dailyFrom != "" && String.CompareOrdinal(t.dailyFrom, t.dailyUntil) <= 0,
+                    "每日任务的结束日期早于开始日期。");
+            }
+            foreach (var range in t.dailyRanges)
+            {
+                Date(dates, range.from);
+                Date(dates, range.until);
+                Require(String.CompareOrdinal(range.from, range.until) <= 0, "每日任务历史时段无效。");
+            }
+            string last = null;
+            foreach (string day in t.dailyDone)
+            {
+                Date(dates, day);
+                Require(String.CompareOrdinal(last, day) < 0, "每日完成记录需要按日期排列且不重复。");
+                last = day;
+            }
+            foreach (LogItem l in t.logs)
+            {
+                Require(l != null && !String.IsNullOrWhiteSpace(l.text), "进展记录不能为空。");
+                Unique(ids, l.id);
+                Date(dates, l.date);
+            }
+        }
+        // Each task has at most one predecessor. Colour the chain iteratively
+        // to bound work to O(tasks) even for deep, reverse-ordered imports.
+        var visited = new HashSet<string>();
+        var chain = new HashSet<string>();
+        foreach (Todo start in data.tasks)
+        {
+            var t = start;
+            while (t.prev != "" && !visited.Contains(t.id))
+            {
+                Require(chain.Add(t.id), "前后步骤形成了循环。");
+                Todo parent;
+                Require(tasks.TryGetValue(t.prev, out parent) && parent.p == t.p, "前一步缺失或不属于同一个项目。");
+                // A step may join the recurring sequence on a later date.
+                // Only the current instance day needs to match its predecessor.
+                Require((t.dailyFrom != "") == (parent.dailyFrom != ""), "前后步骤需要一起设为每日任务或普通任务。");
+                Require(t.dailyFrom == "" || t.plan == parent.plan, "每日任务的前后步骤需要安排在同一天。");
+                Require(t.done == "" || parent.done != "", "已完成任务的前一步尚未完成。");
+                t = parent;
+            }
+            if (chain.Count > 0) { visited.UnionWith(chain); chain.Clear(); }
+        }
+        foreach (var note in data.notes) { Date(dates, note.Key); Require(note.Value != null, "每日随记无效。"); }
+    }
+
+    static Dictionary<string, object> Obj(object raw)
+    {
+        var o = raw as Dictionary<string, object>;
+        Require(o != null, "Tick 备份的对象格式错误。");
+        return o;
+    }
+
+    static T Field<T>(Dictionary<string, object> o, string name)
+    {
+        object value;
+        Require(o.TryGetValue(name, out value) && value is T, "缺少字段或字段类型错误：" + name);
+        return (T)value;
+    }
+
+    // Decode from untyped JSON, not Deserialize<Db>. Automatic coercions and
+    // object initializers must never fill in missing fields in a broken backup.
+    public static Db Decode(string json)
+    {
+        Require(!String.IsNullOrWhiteSpace(json) && json.Length <= MaxChars, "数据为空或文件过大。");
+        var parser = new JavaScriptSerializer { MaxJsonLength = MaxChars, RecursionLimit = 16 };
+        Dictionary<string, object> root;
+        try { root = Obj(parser.DeserializeObject(json)); }
+        catch (ArgumentException e) { throw new InvalidDataException("备份内容无法解析。", e); }
+        catch (InvalidOperationException e) { throw new InvalidDataException("备份格式不受支持。", e); }
+        int version = Field<int>(root, "version");
+        if (version != 1) throw new InvalidDataException("不支持此版本的Tick 数据。");
+        Db db = new Db();
+        foreach (object item in Field<object[]>(root, "projects"))
+        {
+            var p = Obj(item);
+            db.projects.Add(new Project {
+                id = Field<string>(p, "id"), name = Field<string>(p, "name"), color = Field<int>(p, "color"),
+                sample = p.ContainsKey("sample") && Field<bool>(p, "sample")
+            });
+        }
+        foreach (object item in Field<object[]>(root, "tasks"))
+        {
+            var raw = Obj(item);
+            var task = new Todo {
+                id = Field<string>(raw, "id"), name = Field<string>(raw, "name"),
+                p = Field<string>(raw, "p"), prev = Field<string>(raw, "prev"),
+                plan = Field<string>(raw, "plan"), due = Field<string>(raw, "due"),
+                done = Field<string>(raw, "done"), created = Field<string>(raw, "created"),
+                star = Field<bool>(raw, "star"),
+                dailyFrom = raw.ContainsKey("dailyFrom") ? Field<string>(raw, "dailyFrom") : "",
+                dailyUntil = raw.ContainsKey("dailyUntil") ? Field<string>(raw, "dailyUntil") : ""
+            };
+            if (raw.ContainsKey("dailyDone"))
+            {
+                var days = new SortedSet<string>(StringComparer.Ordinal);
+                foreach (var day in Field<object[]>(raw, "dailyDone"))
+                {
+                    Require(day is string, "每日完成日期格式无效。");
+                    days.Add((string)day);
+                }
+                task.dailyDone.AddRange(days);
+            }
+            if (raw.ContainsKey("dailyRanges"))
+            {
+                foreach (var pair in Field<object[]>(raw, "dailyRanges"))
+                {
+                    var range = Obj(pair);
+                    task.dailyRanges.Add(new DailyRange {
+                        from = Field<string>(range, "from"), until = Field<string>(range, "until")
+                    });
+                }
+            }
+            foreach (object entry in Field<object[]>(raw, "logs"))
+            {
+                var log = Obj(entry);
+                task.logs.Add(new LogItem { id = Field<string>(log, "id"), date = Field<string>(log, "date"),
+                    text = Field<string>(log, "text") });
+            }
+            db.tasks.Add(task);
+        }
+        foreach (var note in Field<Dictionary<string, object>>(root, "notes"))
+            db.notes.Add(note.Key, note.Value as string);
+        Validate(db);
+        return db;
+    }
+
+    public static string Encode(Db db)
+    {
+        Validate(db);
+        return new JavaScriptSerializer { MaxJsonLength = MaxChars, RecursionLimit = 16 }.Serialize(db);
+    }
+
+    IEnumerable<string> Snapshots()
+    {
+        if (!Directory.Exists(backups)) yield break;
+        foreach (string file in Directory.GetFiles(backups, "????????.json").OrderByDescending(x => x, StringComparer.Ordinal))
+        {
+            DateTime date;
+            if (DateTime.TryParseExact(Path.GetFileNameWithoutExtension(file), "yyyyMMdd",
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out date)) yield return file;
+        }
+    }
+
+    public Db Load()
+    {
+        lock (gate)
+        {
+            if (closed) throw new ObjectDisposedException("Store");
+            Flush();
+            Directory.CreateDirectory(root);
+            Recovered = false;
+            Exception issue = null;
+            foreach (string path in new[] { current, previous }.Concat(Snapshots()))
+            {
+                Db data;
+                string json;
+                try
+                {
+                    if (new FileInfo(path).Length > 4L * MaxChars) throw new InvalidDataException("备份文件过大。");
+                    json = File.ReadAllText(path, Utf8);
+                    data = Decode(json);
+                }
+                catch (FileNotFoundException) { continue; }
+                catch (InvalidDataException e) { issue = e; continue; }
+                catch (DecoderFallbackException e) { issue = e; continue; }
+                if (path != current)
+                {
+                    // Preserve unexpected data verbatim rather than overwriting it
+                    // or allowing it to replace the last readable previous copy.
+                    WriteAtomic(json, Path.Combine(root, "unreadable-" + DateTime.UtcNow.Ticks + ".json"));
+                    Recovered = true;
+                }
+                return data;
+            }
+            if (issue != null) throw new InvalidDataException("无法读取任务和备份，已保留原文件。", issue);
+            return new Db();
+        }
+    }
+
+    void WriteAtomic(string json, string fallback)
+    {
+        string tmp = Path.Combine(root, "tasks-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            var bytes = Utf8.GetBytes(json);
+            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes, 0, bytes.Length);
+                stream.Flush(true);
+            }
+            if (File.Exists(current)) File.Replace(tmp, current, fallback, true);
+            else File.Move(tmp, current);
+        }
+        finally
+        {
+            if (File.Exists(tmp)) File.Delete(tmp);
+        }
+    }
+
+    void DailySnapshot()
+    {
+        Directory.CreateDirectory(backups);
+        string today = DateTime.Today.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".json";
+        string path = Path.Combine(backups, today);
+        if (File.Exists(path)) return;
+        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.Copy(File.Exists(previous) ? previous : current, tmp);
+            File.Move(tmp, path);
+        }
+        finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        foreach (string old in Snapshots().Skip(14)) File.Delete(old);
+    }
+
+    public void Save(Db db)
+    {
+        if (db == null) throw new ArgumentNullException("db");
+        lock (gate)
+        {
+            if (closed) throw new ObjectDisposedException("Store");
+            // The UI is free to mutate its lists after Save returns. Strings
+            // are immutable; only containers and records need copying.
+            var snapshot = db.Snapshot();
+            // Keep the latest two complete revisions during bursts. Both files
+            // (tasks and tasks.previous) must reflect the last two user edits.
+            if (pending.Count == 2) pending.Dequeue();
+            pending.Enqueue(snapshot);
+            if (!running)
+            {
+                running = true;
+                ThreadPool.QueueUserWorkItem(WritePending);
+            }
+        }
+    }
+
+    void WritePending(object unused)
+    {
+        while (true)
+        {
+            Db db;
+            lock (gate)
+            {
+                if (pending.Count == 0)
+                {
+                    running = false;
+                    Monitor.PulseAll(gate);
+                    return;
+                }
+                db = pending.Dequeue();
+            }
+            string error = null;
+            try
+            {
+                string json = Encode(db);
+                Directory.CreateDirectory(root);
+                WriteAtomic(json, previous);
+                DailySnapshot();
+            }
+            catch (Exception e) { error = e.Message; }
+            lock (gate) lastError = error;
+        }
+    }
+
+    public void Flush()
+    {
+        lock (gate)
+        {
+            while (running) Monitor.Wait(gate);
+            if (lastError != null) throw new IOException(lastError);
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            closed = true;
+            while (running) Monitor.Wait(gate);
+        }
+    }
+}

@@ -1,0 +1,16 @@
+/build/
+/dist/*
+!/dist/Tick.exe
+!/dist/Inter-LICENSE.txt
+node_modules/
+.vs/
+*.user
+*.log
+*.tmp
+*.bak
+tasks*.json
+native.json
+window.json
+backups/
+native-test-*/
+store-qa-*/
