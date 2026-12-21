@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
@@ -188,24 +189,47 @@ public partial class Home : Window
         var scroller=new ScrollViewer{Content=el,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,PanningMode=PanningMode.VerticalOnly,CanContentScroll=false};
         scroller.Resources[typeof(ScrollBar)]=ScrollStyle();return scroller;
     }
-    ContextMenu MenuShell(){
-        var m=new ContextMenu{FontFamily=Face,Foreground=ink,Background=surface,BorderBrush=edge,Padding=new Thickness(4),HasDropShadow=true};
+    FrameworkElementFactory MenuFrame(){
         var root=new FrameworkElementFactory(typeof(Border));root.SetValue(Border.BackgroundProperty,surface.Clone());root.SetValue(Border.BorderBrushProperty,edge.Clone());root.SetValue(Border.BorderThicknessProperty,new Thickness(1));root.SetValue(Border.PaddingProperty,new Thickness(5));root.SetValue(Border.CornerRadiusProperty,new CornerRadius(8));
         var scroll=new FrameworkElementFactory(typeof(ScrollViewer));scroll.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty,ScrollBarVisibility.Auto);scroll.SetValue(FrameworkElement.MaxHeightProperty,390.0);
         scroll.AppendChild(new FrameworkElementFactory(typeof(ItemsPresenter)));root.AppendChild(scroll);
-        m.Template=new ControlTemplate(typeof(ContextMenu)){VisualTree=root};
+        return root;
+    }
+    ContextMenu MenuShell(){
+        var m=new ContextMenu{FontFamily=Face,Foreground=ink,Background=surface,BorderBrush=edge,Padding=new Thickness(4),HasDropShadow=true};
+        m.Template=new ControlTemplate(typeof(ContextMenu)){VisualTree=MenuFrame()};
         SetTypeRendering(m);
         m.Resources[typeof(ScrollBar)]=ScrollStyle();
         m.Opened+=(s,e)=>Hold(1);m.Closed+=(s,e)=>Hold(-1);return m;
     }
-    MenuItem AddMenu(ContextMenu m,string caption,Action act,bool marked=false,Brush fg=null){
+    MenuItem MenuEntry(string caption,bool marked=false,Brush fg=null,bool submenu=false){
         var label=Txt(caption,13,fg??(marked?sky:ink));label.MaxWidth=310;
-        var item=new MenuItem{Header=Line(null,marked?Glyph("check",15,sky):new Border{Width=15},label),MinWidth=150,Background=Brushes.Transparent};
+        var icon=submenu?Glyph("right",15,second):marked?Glyph("check",15,sky):new Border{Width=15};
+        var item=new MenuItem{Header=Line(null,icon,label),MinWidth=150,Background=Brushes.Transparent};
+        AutomationProperties.SetName(item,caption);
         var bd=new FrameworkElementFactory(typeof(Border));bd.SetValue(Border.BackgroundProperty,new TemplateBindingExtension(Control.BackgroundProperty));bd.SetValue(Border.CornerRadiusProperty,new CornerRadius(5));bd.SetValue(Border.PaddingProperty,T(10,7));
         var cp=new FrameworkElementFactory(typeof(ContentPresenter));cp.SetValue(ContentPresenter.ContentSourceProperty,"Header");bd.AppendChild(cp);
         var skin=new ControlTemplate(typeof(MenuItem)){VisualTree=bd};
+        if(submenu){
+            var popup=new FrameworkElementFactory(typeof(Popup),"PART_Popup");
+            popup.SetValue(Popup.PlacementProperty,PlacementMode.Right);
+            popup.SetValue(Popup.VerticalOffsetProperty,-6.0);
+            popup.SetValue(Popup.AllowsTransparencyProperty,true);
+            popup.SetBinding(Popup.IsOpenProperty,new Binding("IsSubmenuOpen"){RelativeSource=RelativeSource.TemplatedParent,Mode=BindingMode.TwoWay});
+            popup.AppendChild(MenuFrame());
+            var grid=new FrameworkElementFactory(typeof(Grid));
+            grid.AppendChild(bd);grid.AppendChild(popup);skin.VisualTree=grid;
+        }
         var tr=new Trigger{Property=MenuItem.IsHighlightedProperty,Value=true};tr.Setters.Add(new Setter(Control.BackgroundProperty,hover.Clone()));skin.Triggers.Add(tr);item.Template=skin;
-        item.Click+=(s,e)=>{m.IsOpen=false;Dispatcher.BeginInvoke(act,DispatcherPriority.Normal);};
+        return item;
+    }
+    MenuItem AddMenu(ItemsControl m,string caption,Action act,bool marked=false,Brush fg=null){
+        var item=MenuEntry(caption,marked,fg);
+        item.Click+=(s,e)=>{
+            var menu=m as ContextMenu??m.Parent as ContextMenu;
+            if(menu!=null)menu.IsOpen=false;
+            Dispatcher.BeginInvoke(act,DispatcherPriority.Normal);
+        };
         m.Items.Add(item);return item;
     }
     void Pop(ContextMenu m,FrameworkElement target){

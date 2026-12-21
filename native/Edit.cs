@@ -189,6 +189,31 @@ public partial class Home : Window
         return ids;
     }
 
+    bool ConfirmProjectMove(Window owner, Todo task, string destination, int following)
+    {
+        if (task.prev == "" && following == 0) return true;
+        string message = "将「" + EdShort(task.name, 40) + "」移到「" + EdShort(destination, 40) + "」。";
+        if (task.prev != "") message += "\n将解除与前一步「" + EdShort(index[task.prev].name, 40) + "」的关联。";
+        if (following > 0) message += "\n" + following + " 个后续步骤也会一起移动。";
+        return Ask(owner, "移动任务", message);
+    }
+
+    void SetBranchProject(HashSet<string> branch, string pid)
+    {
+        foreach (var id in branch) index[id].p = pid;
+    }
+
+    bool MoveTaskToProject(Window owner, Todo task, string pid, string destination)
+    {
+        if (task.p == pid || !db.tasks.Contains(task)) return false;
+        var branch = EdBranch(task, db.tasks);
+        if (!ConfirmProjectMove(owner, task, destination, branch.Count - 1)) return false;
+        task.prev = "";
+        SetBranchProject(branch, pid);
+        if (work == null) Flash(pid == "" ? "已移至未分组" : "已加入「" + EdShort(destination, 18) + "」");
+        return true;
+    }
+
     void EdTask(Window owner, Todo task, bool create, bool following, Todo peer=null)
     {
         var w = Sheet(owner, create ? (peer!=null ? "添加同级任务" : following ? "添加下一步" : "添加任务") : "任务详情", 446, create ? 348 : 529);
@@ -287,13 +312,10 @@ public partial class Home : Window
             if(linked&&every&&!dailyChange&&branch().Count>1&&task.plan!=dailyStart){
                 warn("请保留这组每日步骤的共同计划日期。");return;
             }
-            if (!create && task.p != pid && branch().Count > 1) {
-                if (!Ask(w, "移动后续步骤", "这项任务还连接了 " + (branch().Count - 1) +
-                    " 个后续步骤。要将它们一并移到「" + EdShort(ProjectName(pid), 40) + "」吗？")) return;
-            }
+            bool moving = !create && task.p != pid;
+            if (moving && !ConfirmProjectMove(w, task, ProjectName(pid), branch().Count - 1)) return;
             if(changeChain&&!ChangeDaily(w,task,every,start))return;
-            if (!create && task.p != pid && branch().Count > 1)
-                foreach (var t in db.tasks) if (descendants.Contains(t.id)) t.p = pid;
+            if (moving) SetBranchProject(descendants, pid);
             if(every){
                 if(!DailyTasks.Active(task)||task.plan!=dailyStart)
                     DailyTasks.Enable(task,dailyStart,now);

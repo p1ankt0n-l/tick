@@ -8,7 +8,11 @@ public partial class Home {
     readonly Dictionary<string,int> sections=new Dictionary<string,int>();
     string SameParent(Todo t){
         Todo parent;
-        return t.prev!="" && index.TryGetValue(t.prev,out parent) && parent.plan==t.plan ? t.prev : "";
+        if(t.prev==""||!index.TryGetValue(t.prev,out parent))return "";
+        // A step planned for yesterday may be finished alongside today's child.
+        bool together=parent.plan==t.plan ||
+            (parent.done!="" && (parent.done==t.plan || parent.done==t.done));
+        return together?t.prev:"";
     }
     int Depth(Todo t){int n;return levels.TryGetValue(t.id,out n)?n:0;}
     // Pin today's series in the list views without moving its stored project order.
@@ -19,38 +23,48 @@ public partial class Home {
         if(roots.TryGetValue(t.id,out root)&&sections.TryGetValue(root.id,out section))return section;
         return t.done!=""?2:String.CompareOrdinal(t.plan,today)>0?1:0;
     }
-    void ArrangeSteps(){
-        levels.Clear();roots.Clear();sections.Clear();
+    // Use the same stable, iterative traversal for the lists and a calendar day's visible rows.
+    static List<Todo> StepOrder(List<Todo> tasks,Func<Todo,string> parentOf,Dictionary<string,int> depths){
         var children=new Dictionary<string,List<Todo>>();
-        foreach(var t in db.tasks){
-            var key=SameParent(t);
+        foreach(var t in tasks){
+            var key=parentOf(t);
             if(key=="")continue;
             List<Todo> list;
             if(!children.TryGetValue(key,out list))children[key]=list=new List<Todo>();
             list.Add(t);
         }
-        if(children.Count==0)return;
-        var ordered=new List<Todo>(db.tasks.Count);
+        if(children.Count==0)return tasks;
+        var ordered=new List<Todo>(tasks.Count);
         var pending=new Stack<Todo>();
-        foreach(var root in db.tasks){
-            if(SameParent(root)!="")continue;
+        foreach(var root in tasks){
+            if(parentOf(root)!="")continue;
             if(!children.ContainsKey(root.id)){ordered.Add(root);continue;}
-            bool complete=true;
-            levels[root.id]=0;pending.Push(root);
+            depths[root.id]=0;pending.Push(root);
             while(pending.Count>0){
-                var current=pending.Pop();ordered.Add(current);roots[current.id]=root;
-                if(current.done=="")complete=false;
+                var current=pending.Pop();ordered.Add(current);
                 List<Todo> list;
                 if(!children.TryGetValue(current.id,out list))continue;
                 for(int i=list.Count-1;i>=0;i--){
-                    levels[list[i].id]=levels[current.id]+1;
+                    depths[list[i].id]=depths[current.id]+1;
                     pending.Push(list[i]);
                 }
             }
-            sections[root.id]=complete?2:String.CompareOrdinal(root.plan,today)>0?1:0;
         }
-        if(ordered.Count!=db.tasks.Count)throw new InvalidOperationException("步骤关系存在循环。");
-        db.tasks=ordered;
+        if(ordered.Count!=tasks.Count)throw new InvalidOperationException("步骤关系存在循环。");
+        return ordered;
+    }
+    void ArrangeSteps(){
+        levels.Clear();roots.Clear();sections.Clear();
+        db.tasks=StepOrder(db.tasks,SameParent,levels);
+        if(levels.Count==0)return;
+        Todo root=null;
+        foreach(var task in db.tasks){
+            int depth;
+            if(!levels.TryGetValue(task.id,out depth))continue;
+            if(depth==0){root=task;sections[root.id]=2;}
+            roots[task.id]=root;
+            if(task.done=="")sections[root.id]=Math.Min(sections[root.id],String.CompareOrdinal(task.plan,today)>0?1:0);
+        }
     }
     int EndOfBranch(int start){
         int depth=Depth(db.tasks[start]),end=start+1;

@@ -3,6 +3,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Windows;
+using System.Windows.Controls;
 
 public partial class Home : Window
 {
@@ -70,6 +71,38 @@ public partial class Home : Window
             Index();
             Test(db.tasks.SequenceEqual(ordered) && db.tasks.All(t => t.prev == predecessors[t.id]),
                 "reverse move preserves order and all dependencies");
+
+            db = new Db();
+            var projectEntry = new Project { name = "实验计划" };
+            db.projects.Add(projectEntry);
+            var carried = new Todo { name = "整理原始数据", plan = yesterday, p = projectEntry.id };
+            var child = new Todo { name = "绘制曲线", prev = carried.id, p = projectEntry.id };
+            var detail = new Todo { name = "标记峰值", prev = child.id, p = projectEntry.id };
+            var separate = new Todo { name = "查阅文献", p = projectEntry.id };
+            db.tasks.AddRange(new[] { child, separate, carried, detail });
+            Index();RepaintList();
+            Test(Depth(child)==0 && ToggleTask(carried,this) && Depth(child)==1 && Depth(detail)==2 &&
+                 AllSection(carried)==0 && carried.plan==yesterday, "checking a carry joins today's steps immediately");
+            var calendarRows=RvRows(this,RvRead(date,1,true),false)
+                .Select(row=>DeleteCheckNodes<Button>(row).Single()).ToArray();
+            Test(calendarRows.Select(b=>b.Padding.Left).SequenceEqual(new double[]{8,8,25,42}) &&
+                 DeleteCheckNodes<TextBlock>(calendarRows[1]).Any(t=>t.Text==carried.name),
+                 "calendar renders completed parent before its pending children");
+            Test(ToggleTask(carried,this) && Depth(child)==0 && Depth(detail)==1,
+                 "undoing a carry restores the separate groups");
+            ToggleTask(carried,this);ToggleTask(child,this);ToggleTask(detail,this);
+            store.Flush();db=store.Load();Index();RepaintList();UpdateLayout();
+            var sameDay=items.Children.OfType<FrameworkElement>().Where(el=>el.Tag is Todo).ToArray();
+            Test(sameDay.Select(row=>row.Margin.Left).SequenceEqual(new double[]{0,0,17,34}) &&
+                 db.tasks.All(t=>t.id==separate.id||AllSection(t)==2),
+                 "widget restores completed steps with different original dates and independent peers");
+            Capture(shell,"completed-steps");
+            var reviewRows=RvRows(this,RvRead(date,1,false),false)
+                .Select(row=>DeleteCheckNodes<Button>(row).Single());
+            Test(reviewRows.Select(b=>b.Padding.Left).SequenceEqual(new double[]{8,25,42}),
+                 "same-day review keeps nested steps");
+            Test(TaskLine(index[child.id],this,false).Margin.Left==21 &&
+                 TaskLine(index[detail.id],this,false).Margin.Left==42, "full list indents completed steps");
 
             // A new step can join a daily sequence after the first occurrence.
             db = new Db();

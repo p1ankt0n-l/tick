@@ -94,6 +94,137 @@ public partial class Home {
         await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
         return db.tasks.Single(t=>t.name==title);
     }
+    async Task TestProjectMenu(){
+        var original=db;
+        string savedFilter=filter;
+        try{
+            db=new Db();
+            var daily=new Todo{name="阅读文献"};
+            DailyTasks.Enable(daily,today,today);DailyTasks.Toggle(daily,today);
+            daily.logs.Add(new LogItem{text="记下结论"});
+            var root=new Todo{name="整理数据"};
+            var step=new Todo{name="绘制图表",prev=root.id};
+            var next=new Todo{name="提交图表",prev=step.id,plan=Key(DateTime.Today.AddDays(1))};
+            var peer=new Todo{name="核对数据",prev=root.id};
+            db.tasks.AddRange(new[]{daily,root,step,next,peer});SaveRefresh();
+            Func<Todo,MenuItem> submenu=t=>TaskMenu(work??this,t).Items.OfType<MenuItem>()
+                .Single(i=>AutomationProperties.GetName(i)=="加入项目");
+            Action<Todo,string> choose=(t,label)=>{
+                var option=submenu(t).Items.OfType<MenuItem>().Single(i=>AutomationProperties.GetName(i)==label);
+                option.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent,option));
+            };
+            Action<Window,string> click=(dialog,label)=>{
+                var button=DeleteCheckNodes<Button>((DependencyObject)dialog.Content).Single(b=>AutomationProperties.GetName(b)==label);
+                button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent,button));
+            };
+            choose(daily,"＋ 新建项目");
+            await Dispatcher.InvokeAsync(()=>{
+                var dialog=OwnedWindows.Cast<Window>().Single(w=>w.IsVisible);
+                try{
+                    DeleteCheckNodes<TextBox>((DependencyObject)dialog.Content).Single().Text="研究计划";
+                    click(dialog,"保存");
+                }finally{if(dialog.IsVisible)dialog.Close();}
+            },DispatcherPriority.Background).Task;
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            var projectId=db.projects.Single().id;
+            Test(daily.p==projectId&&daily.done==today&&DailyTasks.Active(daily),"create and join a project from a completed daily task");
+
+            // Lay out both menu levels without opening a popup on the desktop.
+            var join=submenu(daily);
+            var menu=(ContextMenu)join.Parent;
+            var size=new Size(500,500);
+            menu.Measure(size);menu.Arrange(new Rect(menu.DesiredSize));
+            var popup=(System.Windows.Controls.Primitives.Popup)join.Template.FindName("PART_Popup",join);
+            var panel=(FrameworkElement)popup.Child;
+            panel.Measure(size);panel.Arrange(new Rect(panel.DesiredSize));
+            Test(join.ActualHeight>0&&join.Items.Count==3&&join.Items.OfType<MenuItem>().All(i=>i.ActualHeight>0),
+                 "project submenu renders the full list of destinations");
+            Capture(menu,"task-menu");Capture(panel,"project-submenu");
+            choose(daily,"未分组");
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            Test(daily.p==""&&daily.dailyDone.Contains(today)&&daily.logs.Count==1,"ungroup without losing progress or daily history");
+            choose(step,"未分组");
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            Test(step.prev==root.id,"selecting the current group retains the previous step");
+            foreach(bool confirm in new[]{false,true}){
+                choose(step,"研究计划");
+                await Dispatcher.InvokeAsync(()=>{
+                    var dialog=OwnedWindows.Cast<Window>().Single(w=>w.IsVisible);
+                    try{
+                        var warning=DeleteCheckNodes<TextBlock>((DependencyObject)dialog.Content).Single(t=>t.Text.Contains(step.name));
+                        Test(warning.Text.Contains(root.name)&&warning.Text.Contains("1 个后续步骤"),"project move explains both affected links");
+                        click(dialog,confirm?"确定":"取消");
+                    }finally{if(dialog.IsVisible)dialog.Close();}
+                },DispatcherPriority.Background).Task;
+                await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+                Test(step.prev==(confirm?"":root.id)&&step.p==(confirm?projectId:"")&&next.p==step.p&&next.prev==step.id&&
+                     root.p==""&&peer.prev==root.id&&peer.p=="",confirm?"only the selected branch moves across days":"cancel leaves the entire branch unchanged");
+            }
+            work=Sheet(this,"测试",850,588,true);filter="-";RefreshWork();
+            choose(daily,"研究计划");
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            Test(filter=="-"&&daily.p==projectId&&!DeleteCheckNodes<FrameworkElement>(fullScroll).Any(el=>el.Tag==daily),
+                 "moving from the full list preserves and refreshes the current filter");
+            store.Flush();
+            var saved=store.Load().tasks.ToDictionary(t=>t.id);
+            Test(saved[daily.id].p==projectId&&saved[next.id].p==projectId&&saved[next.id].prev==step.id&&
+                 saved[step.id].prev==""&&holds==0,"project assignments and valid step links persist");
+
+            filter=projectId;RefreshWork();
+            Test(DeleteCheckNodes<Button>((DependencyObject)work.Content).Any(b=>AutomationProperties.GetName(b)=="编辑项目"),
+                 "selected project has a list edit button");
+            work=null;fullScroll=null;
+            db.projects.Add(new Project{name="空项目"});
+            var manage=MainMenu().Items.OfType<MenuItem>().Single(i=>AutomationProperties.GetName(i)=="管理项目");
+            Test(manage.Items.Count==2,"project management includes empty projects");
+            var entry=manage.Items.OfType<MenuItem>().Single(i=>AutomationProperties.GetName(i)=="研究计划");
+            entry.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent,entry));
+            await Dispatcher.InvokeAsync(()=>{
+                var editor=OwnedWindows.Cast<Window>().Single(w=>w.IsVisible);
+                try{
+                    var input=DeleteCheckNodes<TextBox>((DependencyObject)editor.Content).Single();
+                    input.Text="空项目";click(editor,"保存");
+                    Test(editor.IsVisible&&db.projects.First().name=="研究计划","duplicate name leaves editor open");
+                    input.Text="实验计划";click(editor,"保存");
+                }finally{if(editor.IsVisible)editor.Close();}
+            },DispatcherPriority.Background).Task;
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            store.Flush();
+            Test(store.Load().projects.Single(p=>p.id==projectId).name=="实验计划"&&filter==projectId&&step.p==projectId,
+                 "rename persists with the original project id, filter and tasks");
+            foreach(bool confirm in new[]{false,true}){
+                var edit=TaskMenu(this,step).Items.OfType<MenuItem>().Single(i=>AutomationProperties.GetName(i)=="编辑所属项目");
+                edit.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent,edit));
+                await Dispatcher.InvokeAsync(()=>{
+                    var editor=OwnedWindows.Cast<Window>().Single(w=>w.IsVisible);
+                    try{
+                        Capture((FrameworkElement)editor.Content,"edit-project");
+                        var answer=Dispatcher.InvokeAsync(()=>{
+                            var dialog=editor.OwnedWindows.Cast<Window>().Single(w=>w.IsVisible);
+                            try{
+                                Test(DeleteCheckNodes<TextBlock>((DependencyObject)dialog.Content).Any(t=>t.Text.Contains("实验计划")),
+                                     "project confirmation names the project");
+                                click(dialog,confirm?"删除":"取消");
+                            }finally{if(dialog.IsVisible)dialog.Close();}
+                        },DispatcherPriority.Background);
+                        click(editor,"删除项目");
+                        answer.Task.GetAwaiter().GetResult();
+                        Test(editor.IsVisible!=confirm,"cancel keeps project editor open and confirm closes it");
+                    }finally{if(editor.IsVisible)editor.Close();}
+                },DispatcherPriority.Background).Task;
+                await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+                store.Flush();
+                var data=store.Load();
+                var tasks=data.tasks.ToDictionary(t=>t.id);
+                Test(data.projects.Any(p=>p.id==projectId)!=confirm&&filter==(confirm?"":projectId)&&
+                     tasks[daily.id].p==filter&&tasks[step.id].p==filter&&tasks[next.id].p==filter&&
+                     tasks[daily.id].logs.Count==1&&tasks[daily.id].dailyDone.Contains(today)&&tasks[next.id].prev==step.id,
+                     confirm?"deleted project keeps tasks, logs, daily history and links":"cancel preserves project and all assignments");
+            }
+        }finally{
+            work=null;fullScroll=null;filter=savedFilter;db=original;SaveRefresh();store.Flush();
+        }
+    }
     async Task TestPeerActions(){
         var original=db;
         string savedPage=page,savedProject=project;
@@ -319,6 +450,7 @@ public partial class Home {
             CheckFont("每日待办",FontWeights.Normal,false);
             Test(!ShowInTaskbar,"no taskbar entry");
             await TestDeleteMenu();
+            await TestProjectMenu();
             TestTreeAndDaily();
             await TestPeerActions();
             TestPartialBranches();

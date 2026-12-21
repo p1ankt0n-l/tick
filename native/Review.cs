@@ -278,13 +278,18 @@ public partial class Home : Window
                 title.Margin = new Thickness(8, 13, 0, 5);
                 yield return title;
             }
-            foreach (Todo t in d.Daily.Concat(d.Scheduled).Concat(d.Done))
+            var tasks = d.Daily.Concat(d.Scheduled).Concat(d.Done).ToList();
+            var visible = new HashSet<string>(tasks.Select(t => t.id));
+            var depths = new Dictionary<string, int>();
+            foreach (Todo t in StepOrder(tasks, item => visible.Contains(item.prev) ? item.prev : "", depths))
             {
+                int depth;
+                depths.TryGetValue(t.id, out depth);
                 bool daily = RvDaily(t, d.Key);
                 if (DailyTasks.Completed(t, d.Key))
                 {
                     yield return RvRow("check", daily ? "完成 · 每日" : "完成",
-                        t.name, ProjectName(t.p), () => Edit(w, t));
+                        t.name, ProjectName(t.p), () => Edit(w, t), depth: depth);
                     continue;
                 }
                 bool carried = !daily && d.Key == today && DailyTasks.Carried(t, today);
@@ -299,7 +304,7 @@ public partial class Home : Window
                     tag = t.due == d.Key ? "截止" : t.plan == d.Key ? "计划" : "顺延";
                     if (t.done != "") tag += " · 已完成";
                 }
-                yield return RvRow("cal", tag, t.name, ProjectName(t.p), () => Edit(w, t), carried);
+                yield return RvRow("cal", tag, t.name, ProjectName(t.p), () => Edit(w, t), carried, depth);
             }
             foreach (var pair in d.Logs)
                 yield return RvRow("pen", "进展", pair.Value.text, pair.Key.name, () => Edit(w, pair.Key));
@@ -308,7 +313,7 @@ public partial class Home : Window
         }
     }
 
-    FrameworkElement RvRow(string symbol, string kind, string text, string sourceName, Action action, bool carried=false)
+    FrameworkElement RvRow(string symbol, string kind, string text, string sourceName, Action action, bool carried=false, int depth=0)
     {
         var accent = carried ? alert : sky;
         var label = Txt(kind, 12, accent);
@@ -324,7 +329,7 @@ public partial class Home : Window
             stack.Children.Add(sub);
         }
         var row = Hit(Line(left, null, stack), action, "", double.NaN);
-        row.Padding = T(8, 8);
+        row.Padding = new Thickness(8 + Math.Min(depth, 5) * 17, 8, 8, 8);
         row.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         System.Windows.Automation.AutomationProperties.SetName(row, kind + " " + body.Text);
         return Col(row, Hairline());

@@ -151,7 +151,8 @@ public partial class Home : Window {
         }
         bool stays=t.plan==today && (t.done==""||t.done==today);
         DailyTasks.Toggle(t,Key(DateTime.Today));
-        if(roots.ContainsKey(t.id))ArrangeSteps();
+        // Completing a carried task can join it to today's steps for the first time.
+        if(!stays||roots.ContainsKey(t.id))ArrangeSteps();
         store.Save(db);
         if(!stays||folded)RepaintList();
         else{
@@ -216,6 +217,13 @@ public partial class Home : Window {
     ContextMenu TaskMenu(Window owner,Todo t,Point? origin=null){
         var m=MenuShell();
         AddMenu(m,"编辑与进展",()=>Edit(owner,t));
+        var join=MenuEntry("加入项目",submenu:true);
+        m.Items.Add(join);
+        ProjectChoices(join,t.p,id=>{
+            if(MoveTaskToProject(owner,t,id,ProjectName(id)))SaveRefresh();
+        },()=>ProjectEditor(null,t));
+        var assigned=db.projects.Find(p=>p.id==t.p);
+        if(assigned!=null)AddMenu(m,"编辑所属项目",()=>ProjectEditor(assigned));
         AddMenu(m,"添加同级任务",()=>AddPeer(owner,t));
         AddMenu(m,"添加下一步",()=>AddNext(owner,t));
         AddMenu(m,DailyTasks.Active(t)?"停止每日重复":"设为每日任务",()=>ChangeDailyShortcut(owner,t),DailyTasks.Active(t));
@@ -223,10 +231,9 @@ public partial class Home : Window {
             AddMenu(m,t.star?"取消重要":"标为重要",()=>{t.star=!t.star;SaveRefresh();});
             if(!DailyTasks.Active(t))AddMenu(m,"移到明天",()=>{t.plan=Key(DateTime.Today.AddDays(1));SaveRefresh();});
         }
-        var remove=AddMenu(m,"删除任务",()=>{
+        AddMenu(m,"删除任务",()=>{
             if(ConfirmDeleteTask(owner,t,origin))SaveRefresh();
         },false,alert);
-        AutomationProperties.SetName(remove,"删除任务");
         return m;
     }
     void RepaintList(){
@@ -272,10 +279,10 @@ public partial class Home : Window {
     void SettingsMenu(){Pop(MainMenu(),menuButton);}
     ContextMenu MainMenu(){
         var m=MenuShell();
-        var settings=AddMenu(m,"设置",OpenSettings);
-        AutomationProperties.SetName(settings,"设置");
+        AddMenu(m,"设置",OpenSettings);
         AddMenu(m,"添加每日任务",StartDailyDraft);
         AddMenu(m,"全部待办",()=>OpenWork("清单"));
+        ProjectManagement(m);
         AddMenu(m,"今日随记",()=>Daily(this,DateTime.Today));
         AddMenu(m,folded?"展开小窗":"折叠小窗",Fold);
         AddMenu(m,"收至系统托盘",Hide);AddMenu(m,"退出 Tick",Close);

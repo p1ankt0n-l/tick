@@ -40,39 +40,62 @@ public partial class Home : Window {
         else content=AllView();
         panel.Children.Add(content);work.Content=Box(panel,paper);
     }
-    Button PickProject(bool all){
+    void ProjectChoices(ItemsControl menu,string current,Action<string> choose,Action create,bool all=false){
+        if(all)AddMenu(menu,"全部项目",()=>choose(""),current=="");
+        string ungrouped=all?"-":"";
+        AddMenu(menu,"未分组",()=>choose(ungrouped),current==ungrouped);
+        foreach(var p in db.projects)AddMenu(menu,p.name,()=>choose(p.id),p.id==current);
+        AddMenu(menu,"＋ 新建项目",create,false,sky);
+    }
+    void ProjectManagement(ContextMenu menu){
+        if(db.projects.Count==0)return;
+        var manage=MenuEntry("管理项目",submenu:true);
+        menu.Items.Add(manage);
+        foreach(var p in db.projects)AddMenu(manage,p.name,()=>ProjectEditor(p));
+    }
+    FrameworkElement PickProject(bool all){
         string label=all&&filter==""?"全部项目":ProjectName(all?filter:project);
+        var selectedProject=db.projects.Find(p=>p.id==(all?filter:project));
         Button pick=null;
-        pick=Cmd(label.Length>14?label.Substring(0,14)+"…":label,()=>{
+        pick=Cmd(EdShort(label,14),()=>{
             var m=MenuShell();
             Action<string> choose=id=>{if(all)filter=id;else project=id;limit=36;RefreshWork();};
-            if(all)AddMenu(m,"全部项目",()=>choose(""),filter=="");
-            AddMenu(m,"未分组",()=>choose(all?"-":""),all?filter=="-":project=="");
-            foreach(var p in db.projects)AddMenu(m,p.name,()=>choose(p.id),p.id==(all?filter:project));
-            AddMenu(m,"＋ 新建项目",()=>ProjectEditor(null),false,sky);
+            ProjectChoices(m,all?filter:project,choose,()=>ProjectEditor(null),all);
+            ProjectManagement(m);
             Pop(m,pick);
         },"down",ink,surface);
-        return pick;
+        if(selectedProject==null)return pick;
+        pick.ToolTip=label;
+        return Row(pick,Space(5),IconBtn("pen","编辑项目",()=>ProjectEditor(selectedProject)));
     }
-    void ProjectEditor(Project p){
-        var w=Sheet(work,p==null?"新建项目":"编辑项目",388,206);
+    void ProjectEditor(Project p,Todo assign=null){
+        var w=Sheet(work??this,p==null?"新建项目":"编辑项目",388,206);
+        if(assign!=null||work==null)Near(w,AtPointer());
         var edit=Input(p==null?"":p.name,"项目名称",45);
+        var warning=Txt("",12,alert);
+        edit.TextChanged+=(s,e)=>warning.Text="";
         Action commit=()=>{
             string name=edit.Text.Trim();
-            if(name.Length==0){edit.Focus();return;}
-            if(db.projects.Any(q=>q!=p&&q.name==name)){edit.SelectAll();edit.Focus();return;}
-            if(p==null){p=new Project();db.projects.Add(p);}
-            p.name=name;project=p.id;if(page=="清单")filter=project;
+            if(name.Length==0){warning.Text="请填写项目名称";edit.Focus();return;}
+            if(db.projects.Any(q=>q!=p&&q.name==name)){warning.Text="已有同名项目";edit.SelectAll();edit.Focus();return;}
+            var target=p??new Project();
+            if(assign!=null&&!MoveTaskToProject(w,assign,target.id,name))return;
+            target.name=name;
+            if(p==null)db.projects.Add(target);
+            if(p==null&&assign==null){project=target.id;if(page=="清单")filter=project;}
             w.DialogResult=true;
         };
-        var bar=new DockPanel{Margin=Top(18)};
+        var bar=new DockPanel{Margin=Top(18),LastChildFill=false};
         DockAt(bar,Primary("保存",commit),Dock.Right);
         if(p!=null)DockAt(bar,Cmd("删除项目",()=>{
-            if(!Ask(w,"删除项目","将删除该项目，已有任务和进展会保存在未分组。"))return;
+            if(!Ask(w,"删除项目","确定删除「"+p.name+"」吗？\n项目中的任务将移到未分组，进展和步骤关联会保留。"))return;
             foreach(var t in db.tasks)if(t.p==p.id)t.p="";
-            db.projects.Remove(p);project=filter="";w.DialogResult=true;
+            db.projects.Remove(p);
+            if(project==p.id)project="";
+            if(filter==p.id)filter="";
+            w.DialogResult=true;
         },"trash",alert),Dock.Left);
-        w.Content=Box(Col(Txt("项目名称",12,second),SpaceV(6),Field(edit,"填写项目名称"),bar),null,0,18,18);
+        w.Content=Box(Col(Line(Txt("项目名称",12,second),warning),SpaceV(6),Field(edit,"填写项目名称"),bar),null,0,18,18);
         w.ContentRendered+=(s,e)=>{edit.Focus();edit.SelectAll();};
         edit.KeyDown+=(s,e)=>{if(e.Key==System.Windows.Input.Key.Enter)commit();};
         Dialogue(w);if(w.DialogResult==true)SaveRefresh();
@@ -81,8 +104,7 @@ public partial class Home : Window {
         if(!db.projects.Any(pr=>pr.id==project))project="";
         if(project==""&&!db.tasks.Any(t=>t.p=="")&&db.projects.Count>0)project=db.projects[0].id;
         var area=new DockPanel();
-        var p=db.projects.Find(q=>q.id==project);
-        var head=Line(Row(PickProject(false),Space(5),p==null?null:IconBtn("pen","编辑项目",()=>ProjectEditor(p))),
+        var head=Line(PickProject(false),
             Row(Cmd("新建项目",()=>ProjectEditor(null),"plus",sky),Space(10),Primary("添加任务",()=>NewTask(work,DateTime.Today))));
         head.Margin=new Thickness(0,0,0,12);
         DockAt(area,head,Dock.Top);
