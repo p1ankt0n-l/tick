@@ -3,10 +3,93 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Threading;
 
 public partial class Home : Window
 {
+    void TestProjectPlacement()
+    {
+        var original = db;
+        string savedProject = project;
+        try
+        {
+            db = new Db();
+            var p = new Project { name = "研究计划" };
+            var q = new Project { name = "组会" };
+            db.projects.AddRange(new[] { p, q });
+            db.defaultProject = p.id;
+            project = q.id;
+            var date = DateTime.Today;
+            string tomorrow = Key(date.AddDays(1)), yesterday = Key(date.AddDays(-1));
+            var first = new Todo { name = "整理数据", p = p.id, done = today };
+            var child = new Todo { name = "核对数据", p = p.id, prev = first.id };
+            var other = new Todo { name = "准备议程", p = q.id };
+            var future = new Todo { name = "查看反馈", p = p.id, plan = tomorrow };
+            var daily = new Todo { name = "每日记录", p = p.id };
+            DailyTasks.Enable(daily, today, today);
+            var carry = new Todo { name = "查阅文献", p = p.id, plan = yesterday };
+            db.tasks.AddRange(new[] { first, child, other, future, daily, carry });
+            SaveRefresh();
+
+            Func<DateTime, string, Todo> add = (when, title) => {
+                var submit = Dispatcher.InvokeAsync(() => {
+                    var dialog = OwnedWindows.Cast<Window>().Single(w => w.IsVisible);
+                    try {
+                        var panel = (FrameworkElement)dialog.Content;
+                        DeleteCheckNodes<TextBox>(panel).Single(t => AutomationProperties.GetName(t) == "任务名称").Text = title;
+                        var button = DeleteCheckNodes<Button>(panel).Single(b => AutomationProperties.GetName(b) == "添加");
+                        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, button));
+                    } finally { if (dialog.IsVisible) dialog.Close(); }
+                }, DispatcherPriority.Background);
+                NewTask(this, when);
+                submit.Task.GetAwaiter().GetResult();
+                return db.tasks.Single(t => t.name == title);
+            };
+            var added = add(date, "编写报告");
+            var later = add(date.AddDays(1), "更新报告");
+            Test(db.tasks.SequenceEqual(new[] { first, child, added, other, future, later, daily, carry }) &&
+                 added.prev == "" && added.p == p.id && Depth(added) == 0,
+                 "project additions follow the last branch on the chosen day without creating dependencies");
+            Test(items.Children.OfType<FrameworkElement>().Select(el => el.Tag).OfType<Todo>()
+                .SequenceEqual(new[] { daily, first, child, added, other }),
+                "today's widget keeps the project together below pinned tasks");
+
+            Write(); quick.Text = "发送报告"; Submit();
+            var quickTask = db.tasks.Single(t=>t.name=="发送报告");
+            Test(quickTask.p == p.id && quickTask.createdTime.Length == 8, "quick entry uses default project and timestamps");
+            store.Flush();
+            Test(store.Load().tasks.Select(t => t.id).SequenceEqual(
+                new[] { first.id, child.id, added.id, quickTask.id, other.id, future.id, later.id, daily.id, carry.id }),
+                "joining a project from the end of the list persists the new order");
+            ReorderEntry(quickTask, other, true);
+            SaveRefresh();
+            Test(db.tasks.IndexOf(quickTask) == db.tasks.IndexOf(other) + 1,
+                "refresh preserves manual reordering across projects");
+
+            var firstOnDate = add(date.AddDays(2), "归档报告");
+            Test(db.tasks.Last() == firstOnDate, "first project task on a new day keeps the default position");
+            var otherDaily = new Todo { name = "收集议题", p = q.id };
+            DailyTasks.Enable(otherDaily, today, today);
+            db.tasks.Add(otherDaily);
+            SaveRefresh();
+            StartDailyDraft(); quick.Text = "记录进度"; Submit();
+            var repeat = db.tasks.Single(t=>t.name=="记录进度");
+            Test(repeat.p == p.id && DailyTasks.Active(repeat), "daily entry also uses the default project");
+            Test(items.Children.OfType<FrameworkElement>().Select(el => el.Tag).OfType<Todo>()
+                .Take(3).SequenceEqual(new[] { daily, repeat, otherDaily }),
+                "daily additions join the right project within the pinned group");
+        }
+        finally
+        {
+            project = savedProject;
+            db = original;
+            SaveRefresh();
+            store.Flush();
+        }
+    }
+
     void TestTreeAndDaily()
     {
         var original = db;

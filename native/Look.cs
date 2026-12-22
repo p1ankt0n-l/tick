@@ -25,6 +25,7 @@ public partial class Home : Window
     static readonly Dictionary<string,string> Symbols=new Dictionary<string,string>{
       {"check","M5 12.3L10 17 19 7"},
       {"pin","M8 3H16 M9 3V9L5 14V15H19V14L15 9V3 M12 15V22"},
+      {"bell","M5 10a7 7 0 0 1 14 0c0 4 2 5 2 7H3c0-2 2-3 2-7M9 20a3 3 0 0 0 6 0M12 2V3"},
       {"menu","M4 12h.2 M12 12h.2 M20 12h.2"},
       {"plus","M4 12H20 M12 4V20"},
       {"repeat","M17 2L21 6 17 10M21 6H8A5 5 0 0 0 3 11M7 22L3 18 7 14M3 18H16A5 5 0 0 0 21 13"},
@@ -41,6 +42,7 @@ public partial class Home : Window
       {"map","M2 9H8V15H2Z M16 3h6v5h-6z M16 16h6v5h-6z M8 12H10Q12 12 12 10V7Q12 5 14 5H16 M10 12Q12 12 12 14V17Q12 19 14 19H16"},
       {"list","M3 6l1.5 1.5L8 4m3 2h10M3 12l1.5 1.5L8 10m3 2h10M3 18l1.5 1.5L8 16m3 2h10"},
       {"arrow","M3 12H20M14 6L20 12 14 18"},
+      {"back","M21 12H3M10 5L3 12 10 19"},
       {"pen","M4 16L17 3l4 4L8 20l-5 1zM14 6l4 4"},
       {"copy","M8 8h12v13H8zM4 16V3h11"},
       {"note","M4 3h16v13l-5 5H4zM15 21v-5h5M8 8h8m-8 4h5"},
@@ -202,10 +204,12 @@ public partial class Home : Window
         m.Resources[typeof(ScrollBar)]=ScrollStyle();
         m.Opened+=(s,e)=>Hold(1);m.Closed+=(s,e)=>Hold(-1);return m;
     }
-    MenuItem MenuEntry(string caption,bool marked=false,Brush fg=null,bool submenu=false){
+    MenuItem MenuEntry(string caption,bool marked=false,Brush fg=null,bool submenu=false,string glyph=null){
         var label=Txt(caption,13,fg??(marked?sky:ink));label.MaxWidth=310;
         var icon=submenu?Glyph("right",15,second):marked?Glyph("check",15,sky):new Border{Width=15};
-        var item=new MenuItem{Header=Line(null,icon,label),MinWidth=150,Background=Brushes.Transparent};
+        var leading=glyph==null?null:Glyph(glyph,17,sky);
+        if(leading!=null)leading.Margin=new Thickness(0,0,8,0);
+        var item=new MenuItem{Header=Line(leading,icon,label),MinWidth=150,Background=Brushes.Transparent};
         AutomationProperties.SetName(item,caption);
         var bd=new FrameworkElementFactory(typeof(Border));bd.SetValue(Border.BackgroundProperty,new TemplateBindingExtension(Control.BackgroundProperty));bd.SetValue(Border.CornerRadiusProperty,new CornerRadius(5));bd.SetValue(Border.PaddingProperty,T(10,7));
         var cp=new FrameworkElementFactory(typeof(ContentPresenter));cp.SetValue(ContentPresenter.ContentSourceProperty,"Header");bd.AppendChild(cp);

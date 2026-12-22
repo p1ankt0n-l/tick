@@ -114,7 +114,8 @@ public partial class Home : Window {
         x.KeyDown+=(s,e)=>{if(e.Key==System.Windows.Input.Key.Enter||e.Key==System.Windows.Input.Key.Return){e.Handled=true;Submit();}};
         var stop=IconBtn("x","取消",()=>{draft="";dailyDraft=false;EndWriting();},quiet,16,23);
         var send=IconBtn("arrow","添加（回车）",Submit,sky,19,27);
-        var field=Field(x,dailyDraft?"每日任务":"写下待办，回车添加",34);
+        var field=Field(x,(dailyDraft?"每日 · ":"添加到 ")+EdShort(ProjectName(db.defaultProject),7),34);
+        field.ToolTip="默认项目 · "+ProjectName(db.defaultProject);
         var flag=IconBtn("repeat","每日任务 · 每天自动重置",()=>{bool repeat=!dailyDraft;EndWriting();dailyDraft=repeat;Write();},dailyDraft?sky:quiet,17,27);
         flag.Background=dailyDraft?selected:Brushes.Transparent;
         entrySlot.Child=Line(null,Row(flag,stop,send),field);
@@ -123,10 +124,11 @@ public partial class Home : Window {
     void Submit(){
         if(quick==null)return;
         var v=quick.Text.Trim();if(v.Length==0){draft="";EndWriting();return;}
-        var task=new Todo{name=v,plan=Key(DateTime.Today)};
+        var task=new Todo{name=v,p=db.defaultProject};
         if(dailyDraft)DailyTasks.Enable(task,task.plan,task.plan);
         dailyDraft=false;
         db.tasks.Add(task);
+        PlaceWithProject(task);
         draft="";EndWriting();SaveRefresh();
         if(items.Children.Count>0){
             var last=items.Children.OfType<FrameworkElement>().LastOrDefault(o=>o.Tag==task);
@@ -135,13 +137,20 @@ public partial class Home : Window {
     }
     bool Waiting(Todo t){Todo p;return t.prev!=""&&index.TryGetValue(t.prev,out p)&&p.done=="";}
     bool ToggleTask(Todo t,Window owner){
-        if(DailyTasks.Active(t)&&!DailyTasks.Scheduled(t,Key(DateTime.Today))){
+        var now=DateTime.Now;
+        string dayKey=Key(now);
+        if(today!=dayKey){
+            today=dayKey;
+            if(DailyTasks.Roll(db,today))store.Save(db);
+            Index();RepaintList();RefreshWork();
+        }
+        if(DailyTasks.Active(t)&&!DailyTasks.Scheduled(t,dayKey)){
             if(owner==this)Flash("还没到每日任务的开始日期");else Ask(owner,"每日任务","这项任务从 "+t.dailyFrom+" 开始。");
             return false;
         }
         if(Waiting(t)){
             if(owner==this)Flash("请先完成「"+index[t.prev].name+"」");
-            else Ask(owner,"等待前一步","请先完成「"+index[t.prev].name+"」。");
+            else Ask(owner,"等待上一步","请先完成「"+index[t.prev].name+"」。");
             return false;
         }
         if(t.done!=""&&db.tasks.Any(q=>q.prev==t.id&&q.done!="")){
@@ -150,7 +159,7 @@ public partial class Home : Window {
             return false;
         }
         bool stays=t.plan==today && (t.done==""||t.done==today);
-        DailyTasks.Toggle(t,Key(DateTime.Today));
+        DailyTasks.Toggle(t,dayKey,now);
         // Completing a carried task can join it to today's steps for the first time.
         if(!stays||roots.ContainsKey(t.id))ArrangeSteps();
         store.Save(db);
@@ -180,21 +189,26 @@ public partial class Home : Window {
         bool carried=DailyTasks.Carried(t,today);
         var name=Txt(t.name,prefs.TaskSize,done?quiet:carried?alert:ink);
         if(done)name.TextDecorations=TextDecorations.Strikethrough;
-        string tip=t.name;
-        if(carried)tip+="\n顺延 · 原计划 "+t.plan;
-        if(t.p!="")tip+="\n"+ProjectName(t.p);
-        if(t.due!="")tip+="\n截止 "+t.due;
-        if(Waiting(t))tip+="\n等待 "+index[t.prev].name;
+        string planned=Todo.Stamp(t.plan,t.planTime),completed=Todo.Stamp(t.done,t.CompletedTime(t.done));
+        string tip=t.name+"\n"+ProjectName(t.p)+"\n创建 "+Todo.Stamp(t.created,t.createdTime);
+        tip+=(carried?"\n顺延 · 原计划 ":"\n计划 ")+planned;
+        if(t.due!="")tip+="\n截止 "+Todo.Stamp(t.due,t.dueTime);
+        if(done)tip+="\n完成 "+completed;
+        if(t.prev!="")tip+=(Waiting(t)?"\n等待 ":"\n上一步 · ")+index[t.prev].name;
         var badges=Row();
+        if(simple&&!done&&t.planTime!="")badges.Children.Add(Txt(" "+t.planTime,11,carried?alert:second));
         if(DailyTasks.Active(t)){
             var mark=Glyph("repeat",15,done?quiet:sky);mark.Margin=T(3);badges.Children.Add(mark);
             tip+="\n每日任务 · 每天自动重置";
         }
         if(t.star&&!done)badges.Children.Add(Glyph("flag",13,sky));
-        if(!done&&t.due!=""&&String.CompareOrdinal(t.due,today)<=0)badges.Children.Add(Txt(t.due==today?" 今天截止":" 已逾期",11,alert));
+        if(!done&&t.due!=""&&String.CompareOrdinal(t.due,today)<=0){
+            string label=t.dueTime==""?"今天截止":t.dueTime+" 截止";
+            badges.Children.Add(Txt(" "+(t.due==today?label:"已逾期"),11,alert));
+        }
         FrameworkElement middle=name;
         if(!simple){
-            var caption=ProjectName(t.p)+"    "+(done?"完成 "+t.done:carried?"顺延 · 原计划 "+t.plan:"计划 "+t.plan)+(t.logs.Count==0?"":"    进展 "+t.logs.Count+" 条");
+            var caption=ProjectName(t.p)+"    "+(done?"完成 "+completed:(carried?"顺延 · 原计划 ":"计划 ")+planned)+(t.logs.Count==0?"":"    进展 "+t.logs.Count+" 条");
             middle=Col(name,Txt(caption,12,second));
         }
         var content=Line(null,badges,middle);content.Margin=T(4);
@@ -224,6 +238,7 @@ public partial class Home : Window {
         },()=>ProjectEditor(null,t));
         var assigned=db.projects.Find(p=>p.id==t.p);
         if(assigned!=null)AddMenu(m,"编辑所属项目",()=>ProjectEditor(assigned));
+        m.Items.Add(PreviousMenu(owner,t));
         AddMenu(m,"添加同级任务",()=>AddPeer(owner,t));
         AddMenu(m,"添加下一步",()=>AddNext(owner,t));
         AddMenu(m,DailyTasks.Active(t)?"停止每日重复":"设为每日任务",()=>ChangeDailyShortcut(owner,t),DailyTasks.Active(t));
@@ -245,7 +260,7 @@ public partial class Home : Window {
         var pending=new List<Todo>();var current=new List<Todo>();var daily=new List<Todo>();
         foreach(var t in db.tasks){
             if(PinnedDaily(t))daily.Add(t);
-            else if(t.done!=""?t.done==today:t.plan==today)current.Add(t);
+            else if(ListDay(t)==today)current.Add(t);
             else if(DailyTasks.Carried(t,today))pending.Add(t);
         }
         // Partition before paging, preserving manual order inside both groups.

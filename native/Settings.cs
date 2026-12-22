@@ -1,4 +1,8 @@
 using System;
+using System.IO;
+using System.Net;
+using System.Reflection;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -10,11 +14,17 @@ public partial class Home : Window
     Window options;
     TextBlock settingsStatus;
     ScrollViewer settingsScroll;
+    static readonly Version runningVersion=Assembly.GetExecutingAssembly().GetName().Version;
+    DateTime nextCheck=DateTime.UtcNow.AddSeconds(8);
+    bool checking;
+    string updateMessage="";
+    Version installed;
+    internal bool RestartForUpdate;
 
     void OpenSettings(){OpenSettingsAt(null);}
     void OpenSettingsAt(Point? anchor){
         if(options!=null){options.Activate();return;}
-        options=Sheet(this,"设置",454,580);
+        options=Sheet(this,"设置",454,780);
         if(anchor.HasValue)Near(options,anchor.Value);
         options.Tag="settings";
         try{
@@ -89,7 +99,7 @@ public partial class Home : Window
         return button;
     }
     FrameworkElement SettingIcon(string data){
-        var path=new Path{Data=Geometry.Parse(data),Stroke=second,StrokeLineJoin=PenLineJoin.Round,
+        var path=new System.Windows.Shapes.Path{Data=Geometry.Parse(data),Stroke=second,StrokeLineJoin=PenLineJoin.Round,
             StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeThickness=1.6};
         var field=new Grid{Width=24,Height=24};
         field.Children.Add(path);
@@ -122,6 +132,75 @@ public partial class Home : Window
             Topmost=prefs.Pin=true;
         }
     }
+    void SetDefaultProject(string id){
+        if(id==db.defaultProject||!db.projects.Exists(p=>p.id==id))return;
+        db.defaultProject=id;
+        SaveRefresh();BuildSettings();
+        SettingsMessage("新任务将使用所选项目");
+    }
+    Button DefaultProjectPicker(){
+        Button picker=null;
+        string label=ProjectName(db.defaultProject);
+        picker=Cmd(EdShort(label,12),()=>{
+            var menu=MenuShell();
+            ProjectChoices(menu,db.defaultProject,SetDefaultProject,()=>ProjectEditor(null,makeDefault:true));
+            Pop(menu,picker);
+        },"down",sky,selected,13,31,10);
+        picker.ToolTip=label;
+        AutomationProperties.SetName(picker,"默认项目");
+        return picker;
+    }
+    void ShowUpdateStatus(string message){
+        updateMessage=message;
+        if(options!=null)BuildSettings();
+    }
+    async void CheckUpdates(bool manual){
+        if(checking||installed!=null)return;
+        checking=true;
+        nextCheck=DateTime.UtcNow.AddHours(12);
+        ShowUpdateStatus("正在检查更新…");
+        try{
+            var release=await Task.Run(()=>TickRelease.LatestAfter(runningVersion));
+            if(release==null){updateMessage="已是最新版本";return;}
+            if(!manual&&!prefs.AutoUpdate){updateMessage="";return;}
+            ShowUpdateStatus("正在下载 "+release.Version.ToString(3)+"…");
+            var bytes=await Task.Run(()=>release.Download());
+            if(!manual&&!prefs.AutoUpdate){updateMessage="";return;}
+            release.Install(Exe,bytes);
+            installed=release.Version;
+            updateMessage=installed.ToString(3)+" 已安装，重启生效";
+            if(options==null)Flash("Tick 已更新，下次启动生效");
+        }catch(WebException){
+            updateMessage="连接 GitHub 失败，请稍后重试";
+            nextCheck=DateTime.UtcNow.AddHours(1);
+        }catch(InvalidDataException ex){
+            updateMessage=ex.Message;
+        }catch(UnauthorizedAccessException){
+            updateMessage="请将程序移到可写文件夹";
+        }catch(IOException){
+            updateMessage="读写失败，请检查文件夹和磁盘";
+        }catch(Exception){
+            updateMessage="更新失败，请稍后重试";
+        }finally{
+            checking=false;
+            if(options!=null)BuildSettings();
+        }
+    }
+    void UpdateAction(){
+        if(installed==null){CheckUpdates(true);return;}
+        if(draft.Length!=0){SettingsMessage("请先保存或取消正在输入的任务");return;}
+        try{store.Flush();}
+        catch(IOException){SettingsMessage("任务保存失败，暂不重启");return;}
+        RestartForUpdate=true;
+        options.Close();
+        Dispatcher.BeginInvoke(new Action(Close));
+    }
+    FrameworkElement UpdateRow(){
+        var action=Cmd(installed!=null?"重启生效":checking?"更新中…":"检查更新",UpdateAction,null,sky,selected,13,31,10);
+        action.IsEnabled=!checking;
+        string hint=updateMessage!=""?updateMessage:prefs.AutoUpdate?"后台下载，重启时生效":"仅手动检查更新";
+        return SettingRow("Tick "+runningVersion.ToString(3),Glyph("window",17,second),action,hint);
+    }
     void BuildSettings(){
         var w=options;
         w.Tag="settings";
@@ -150,6 +229,10 @@ public partial class Home : Window
             themes,
             SettingRow("任务字号",SettingIcon("M3 19L9 4 15 19M5 14H13M15 9H22 M18.5 9V19"),sizeControl),
             SettingRule(),
+            SettingRow("默认项目",Glyph("list",17,second),DefaultProjectPicker()),
+            SettingRow("截止提醒",Glyph("bell",17,second),
+                ReminderPicker(w,prefs.ReminderMinutes,value=>{prefs.ReminderMinutes=value;SavePrefs();},false),
+                "仅在设有截止时间时提醒"),
             SettingRow("添加任务快捷键",SettingIcon("M4 5H20Q22 5 22 7V17Q22 19 20 19H4Q2 19 2 17V7Q2 5 4 5M6 9h.1m4 0h.1m4 0h.1m4 0h.1M6 12h.1m4 0h.1m4 0h.1m4 0h.1M8 15H16"),keys),
             SettingRow("始终置顶",Glyph("pin",17,second),Switch("始终置顶",prefs.Pin,()=>Topmost=prefs.Pin=!prefs.Pin)),
             SettingRow("贴边自动隐藏",SettingIcon("M4 3V21M9 5H20V19H9M10 9L7 12 10 15M7 12H16"),
@@ -158,7 +241,14 @@ public partial class Home : Window
             SettingRow("开机启动",SettingIcon("M12 2V12M6.6 5.8A8.5 8.5 0 1 0 17.4 5.8"),Switch("开机启动",Startup(),SwitchStartup)),
             SettingRule(),
             SettingRow("本地数据",SettingIcon("M3 7L6 3.5H18L21 7V19Q21 21 19 21H5Q3 21 3 19Z M3 8H21M9 12H15"),
-                files,"保留最近 14 个备份日的记录"));
+                files,"保留最近 14 个备份日的记录"),
+            SettingRule(),
+            SettingRow("自动更新",Glyph("repeat",17,second),Switch("自动更新",prefs.AutoUpdate,()=>{
+                prefs.AutoUpdate=!prefs.AutoUpdate;
+                if(!checking&&installed==null)updateMessage="";
+                if(prefs.AutoUpdate)nextCheck=DateTime.UtcNow;
+            })),
+            UpdateRow());
         settingsStatus=Txt("更改自动保存",12,quiet);
         var done=Primary("完成",()=>w.Close());done.MinWidth=76;
         var footer=Line(null,done,Row(Glyph("check",15,quiet),Space(6),settingsStatus));

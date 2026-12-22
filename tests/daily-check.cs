@@ -28,12 +28,47 @@ static class DailyCheck
     {
         var db = Store.Decode(Legacy);
         var t = db.tasks[0];
+        Assert(t.createdTime == "" && t.completionTimes.Count == 0, "Legacy dates do not invent times");
+        Assert(db.EnsureDefaultProject() && db.projects.Single().name == "日常" &&
+               db.defaultProject == t.p && !db.EnsureDefaultProject(), "Migrate old task once");
+        var prior = Store.Decode(Legacy);
+        prior.projects.Add(new Project { name = "其他" });
+        prior.projects.Add(new Project { name = "日常" });
+        prior.EnsureDefaultProject();
+        Assert(prior.projects.Count == 2 && prior.tasks[0].p == prior.projects[1].id, "Reuse existing daily project");
+        t.planTime = "00:00"; t.due = B; t.dueTime = "23:59";
+        string scheduled = Store.Encode(db);
+        var at = new DateTime(2028,2,29,23,59,0);
+        Assert(!t.ReminderDue(at.AddMinutes(-15).AddSeconds(-1),15) &&
+               t.ReminderDue(at.AddMinutes(-15),15) && t.ReminderDue(at.AddMinutes(-7),15),
+               "Reminder window and late start");
+        Assert(!t.ReminderDue(at.AddMinutes(-1),0) && t.ReminderDue(at,0) &&
+               t.ReminderDue(at.AddSeconds(59),0) && !t.ReminderDue(at.AddMinutes(1),0), "Deadline minute");
+        Assert(!t.ReminderDue(at,Todo.ReminderOff), "Global off");
+        t.remindMinutes=1440;
+        Assert(t.ReminderDue(at.AddDays(-1),Todo.ReminderOff) && !t.ReminderDue(at.AddDays(-2),15),
+               "Per-task override across midnight");
+        t.remindMinutes=Todo.ReminderOff;
+        Assert(!t.ReminderDue(at,15), "Per-task off");
+        t.remindMinutes=Todo.UseDefault;
+        t.reminded=true;
+        Assert(!Store.Decode(Store.Encode(db)).tasks.Single().ReminderDue(at,15), "No duplicate on restart");
+        t.reminded=false;
+        Reject(()=>Store.Decode(scheduled.Replace("\"remindMinutes\":-2", "\"remindMinutes\":-3")));
+        Reject(() => Store.Decode(scheduled.Replace("23:59", "24:00")));
+        Reject(() => Store.Decode(scheduled.Replace("00:00", "12:60")));
+        Reject(() => Store.Decode(scheduled.Replace("\"defaultProject\":\"" + t.p + "\"", "\"defaultProject\":\"gone\"")));
         Assert(!DailyTasks.Active(t) && !DailyTasks.Roll(db, B) && t.plan == A, "Existing backlog preserved");
         Assert(DailyTasks.Scheduled(t, A) && !DailyTasks.Scheduled(t, B), "One-off plan");
-        DailyTasks.Toggle(t, B);
+        DailyTasks.Toggle(t, B, new DateTime(2028, 2, 29, 9, 1, 3));
+        Assert(t.CompletedTime(B) == "09:01:03", "One-off clock");
+        Assert(!t.ReminderDue(at,15), "Completed tasks stay silent");
+        string timed = Store.Encode(db);
+        Reject(() => Store.Decode(timed.Replace("09:01:03", "24:01:01")));
+        Reject(() => Store.Decode(timed.Replace("\"" + B + "\":\"09:01:03\"", "\"" + C + "\":\"09:01:03\"")));
         Assert(DailyTasks.Completed(t, B) && t.dailyDone.Count == 0, "One-off completion");
         DailyTasks.Toggle(t, C);
-        Assert(t.done == "" && !DailyTasks.Completed(t, B), "Ordinary undo");
+        Assert(t.done == "" && !DailyTasks.Completed(t, B) && t.CompletedTime(B) == "", "Ordinary undo");
 
         DailyTasks.Enable(t, B, A);
         DailyTasks.Toggle(t, A);
@@ -45,15 +80,16 @@ static class DailyCheck
         Assert(!DailyTasks.Roll(db, B) && t.dailyDone.SequenceEqual(new[] { B }), "Idempotent refresh");
         DailyTasks.Toggle(t, B);
         Assert(t.done == "" && t.dailyDone.Count == 0 && !DailyTasks.Completed(t, B), "Undo");
-        DailyTasks.Toggle(t, B);
+        DailyTasks.Toggle(t, B, new DateTime(2028, 2, 29, 23, 59, 59));
         t.logs.Add(new LogItem { date = B, text = "结果已记录" });
         string key = t.id;
         var copy = db.Snapshot();
         Assert(DailyTasks.Roll(db, D) && !DailyTasks.Roll(db, D), "Skipped a day");
         Assert(t.done == "" && t.plan == D && db.tasks.Count == 1 && t.id == key, "Single instance without backlog");
         Assert(t.logs.Count == 1 && DailyTasks.Completed(t, B) && !DailyTasks.Completed(t, C), "History survived");
-        DailyTasks.Toggle(t, D);
-        Assert(copy.tasks[0].dailyDone.SequenceEqual(new[] { B }), "Independent snapshot");
+        DailyTasks.Toggle(t, D, new DateTime(2028, 3, 2, 0, 0, 0));
+        Assert(copy.tasks[0].dailyDone.SequenceEqual(new[] { B }) && copy.tasks[0].CompletedTime(D) == "" &&
+               t.CompletedTime(D) == "00:00:00" && t.CompletedTime(B) == "23:59:59", "Independent snapshot");
         DailyTasks.Roll(db, B);
         Assert(t.done == B, "Backwards clock");
         DailyTasks.Roll(db, D);
@@ -61,7 +97,7 @@ static class DailyCheck
         Assert(!DailyTasks.Active(t) && t.plan == D && t.done == D, "Deactivate");
         Assert(DailyTasks.Scheduled(t, C) && !DailyTasks.Scheduled(t, E), "Past planned dates retained");
         DailyTasks.Toggle(t, D);
-        Assert(!DailyTasks.Completed(t, D) && DailyTasks.Completed(t, B), "Undo on deactivation day");
+        Assert(!DailyTasks.Completed(t, D) && DailyTasks.Completed(t, B) && t.CompletedTime(D) == "", "Undo on deactivation day");
         Assert(!DailyTasks.Roll(db, E) && t.plan == D, "Disabled does not refresh");
         DailyTasks.Toggle(t, E);
         DailyTasks.Enable(t, F, E);
@@ -70,6 +106,8 @@ static class DailyCheck
         DailyTasks.Toggle(t, F);
         db = Store.Decode(Store.Encode(db));
         t = db.tasks[0];
+        Assert(t.CompletedTime(B) == "23:59:59" && t.planTime == "00:00" && t.dueTime == "23:59" &&
+               db.defaultProject == t.p, "Clocks and project survive JSON");
         Assert(t.dailyDone.SequenceEqual(new[] { B, E, F }) && DailyTasks.Scheduled(t, C), "Round-trip");
         Assert(DailyTasks.Roll(db, "2029-01-01") && t.plan == "2029-01-01" && t.done == "", "Year transition");
         Console.WriteLine("One-off, recurrence, undo, cross-day, gaps, history, re-enable and JSON passed.");

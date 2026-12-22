@@ -104,7 +104,7 @@ public partial class Home : Window
     async Task TestDeleteMenu()
     {
         Test(App.Root.Contains("native-test-") && !dock.Enabled && db.tasks.Count == 0 &&
-             db.projects.Count == 0 && db.notes.Count == 0, "isolated empty delete fixture");
+             db.projects.Single().id == db.defaultProject && db.notes.Count == 0, "isolated empty delete fixture");
         var original = db;
         var area = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea;
         var center = new Point(area.Left + area.Width * 34 / 100, area.Top + area.Height * 27 / 100);

@@ -288,8 +288,9 @@ public partial class Home : Window
                 bool daily = RvDaily(t, d.Key);
                 if (DailyTasks.Completed(t, d.Key))
                 {
+                    string time = t.CompletedTime(d.Key);
                     yield return RvRow("check", daily ? "完成 · 每日" : "完成",
-                        t.name, ProjectName(t.p), () => Edit(w, t), depth: depth);
+                        t.name, (time == "" ? "" : time + "   ") + ProjectName(t.p), () => Edit(w, t), depth: depth);
                     continue;
                 }
                 bool carried = !daily && d.Key == today && DailyTasks.Carried(t, today);
@@ -304,7 +305,8 @@ public partial class Home : Window
                     tag = t.due == d.Key ? "截止" : t.plan == d.Key ? "计划" : "顺延";
                     if (t.done != "") tag += " · 已完成";
                 }
-                yield return RvRow("cal", tag, t.name, ProjectName(t.p), () => Edit(w, t), carried, depth);
+                string clock = t.due == d.Key && !daily ? t.dueTime : t.planTime;
+                yield return RvRow("cal", tag, t.name, (clock == "" ? "" : clock + "   ") + ProjectName(t.p), () => Edit(w, t), carried, depth);
             }
             foreach (var pair in d.Logs)
                 yield return RvRow("pen", "进展", pair.Value.text, pair.Key.name, () => Edit(w, pair.Key));
@@ -322,7 +324,7 @@ public partial class Home : Window
         left.Margin = new Thickness(0, 2, 14, 0);
         var body = Para(text.Length > 320 ? text.Substring(0, 320) + "…" : text, BodySize, carried ? alert : ink);
         var stack = Col(body);
-        if (!String.IsNullOrWhiteSpace(sourceName) && sourceName != "未分组")
+        if (!String.IsNullOrWhiteSpace(sourceName))
         {
             var sub = Txt(sourceName, 12, second);
             sub.Margin = Top(2);
@@ -346,7 +348,7 @@ public partial class Home : Window
             if (!d.Populated) continue;
             if (weekly) text.AppendLine().AppendLine(RvLabel(d.Date));
             foreach (Todo t in d.Done)
-                text.AppendLine((RvDaily(t, d.Key) ? "完成 · 每日  " : "完成  ") +
+                text.AppendLine(Todo.Stamp(RvDaily(t, d.Key) ? "完成 · 每日" : "完成", t.CompletedTime(d.Key)) + "  " +
                     (projects.ContainsKey(t.p) ? "【" + projects[t.p] + "】" : "") + t.name);
             foreach (var pair in d.Logs)
                 text.AppendLine("进展  " + pair.Key.name + "  ·  " + pair.Value.text);

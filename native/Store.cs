@@ -12,9 +12,26 @@ using System.Web.Script.Serialization;
 public sealed class Db
 {
     public int version = 1;
+    public string defaultProject = "";
     public List<Project> projects = new List<Project>();
     public List<Todo> tasks = new List<Todo>();
     public Dictionary<string, string> notes = new Dictionary<string, string>();
+
+    // Run on initial load and restore, after validating the original links.
+    internal bool EnsureDefaultProject()
+    {
+        bool changed = false;
+        if (defaultProject == "")
+        {
+            var target = projects.Find(p => p.name == "日常");
+            if (target == null) { target = new Project { name = "日常" }; projects.Add(target); }
+            defaultProject = target.id;
+            changed = true;
+        }
+        foreach (var t in tasks)
+            if (t.p == "") { t.p = defaultProject; changed = true; }
+        return changed;
+    }
 
     internal Db Snapshot()
     {
@@ -38,6 +55,13 @@ public sealed class Todo
 {
     public string id = Guid.NewGuid().ToString("N"), name = "", p = "", prev = "";
     public string plan, due = "", done = "", created;
+    public string createdTime = "", planTime = "", dueTime = "";
+    public const int UseDefault = -2, ReminderOff = -1, MaxLead = 365 * 24 * 60;
+    public int remindMinutes = UseDefault;
+    public bool reminded;
+    // One local clock reading per completed day, including one-off tasks.
+    // Missing entries in old backups mean the time of day was never recorded.
+    public Dictionary<string, string> completionTimes = new Dictionary<string, string>();
     public bool star;
     public List<LogItem> logs = new List<LogItem>();
     // One task remains one row. A completed day is recorded independently of
@@ -46,12 +70,38 @@ public sealed class Todo
     public List<string> dailyDone = new List<string>();
     public List<DailyRange> dailyRanges = new List<DailyRange>();
 
-    public Todo() { plan = created = DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); }
+    public Todo() { MarkCreated(DateTime.Now); plan = created; }
+    internal void MarkCreated(DateTime now)
+    {
+        created = now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        createdTime = now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+    }
+    internal string CompletedTime(string day)
+    {
+        string value;
+        return completionTimes.TryGetValue(day, out value) ? value : "";
+    }
+    internal bool ReminderDue(DateTime now, int defaultMinutes)
+    {
+        int lead = remindMinutes == UseDefault ? defaultMinutes : remindMinutes;
+        if (lead < 0 || reminded || dueTime == "" || done != "") return false;
+        DateTime deadline;
+        if (!DateTime.TryParseExact(due + " " + dueTime, "yyyy-MM-dd HH:mm",
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out deadline)) return false;
+        // Include the deadline minute. A late startup must not replay old reminders.
+        double minutes = (deadline - now).TotalMinutes;
+        return minutes <= lead && minutes > -1;
+    }
+    internal static string Stamp(string day, string time)
+    {
+        return time == "" ? day : day + " " + time;
+    }
     internal Todo Copy()
     {
         var copy = (Todo)MemberwiseClone();
         copy.logs = logs.ConvertAll(l => l.Copy());
         copy.dailyDone = new List<string>(dailyDone);
+        copy.completionTimes = new Dictionary<string, string>(completionTimes);
         copy.dailyRanges = new List<DailyRange>(dailyRanges);
         return copy;
     }
@@ -111,6 +161,13 @@ public sealed class Store : IDisposable
             DateTimeStyles.None, out result), "记录中有无效日期。");
     }
 
+    static void Clock(string value, bool seconds)
+    {
+        DateTime result;
+        Require(DateTime.TryParseExact(value, seconds ? "HH:mm:ss" : "HH:mm",
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out result), "任务时刻无效。");
+    }
+
     static void Validate(Db data)
     {
         Require(data != null && data.version == 1 && data.notes != null && data.tasks != null
@@ -122,7 +179,9 @@ public sealed class Store : IDisposable
             Require(p != null && !String.IsNullOrWhiteSpace(p.name) && p.color >= 0 && p.color < 6, "项目名称或颜色无效。");
             Unique(ids, p.id);
         }
-        var projectIds = new HashSet<string>(ids) { "" };
+        var projectIds = new HashSet<string>(ids);
+        if (data.defaultProject == "") projectIds.Add(""); // Pre-2.5 backup
+        else Require(projectIds.Contains(data.defaultProject), "默认项目不存在。");
         var tasks = new Dictionary<string, Todo>(data.tasks.Count);
         foreach (Todo t in data.tasks)
         {
@@ -134,6 +193,10 @@ public sealed class Store : IDisposable
             Date(dates, t.created);
             if (t.done != "") Date(dates, t.done);
             if (t.due != "") Date(dates, t.due);
+            if (t.createdTime != "") Clock(t.createdTime, true);
+            if (t.planTime != "") Clock(t.planTime, false);
+            if (t.dueTime != "") { Require(t.due != "", "截止时间缺少日期。"); Clock(t.dueTime, false); }
+            Require(t.remindMinutes >= Todo.UseDefault && t.remindMinutes <= Todo.MaxLead, "提醒时间无效。");
             Require(t.dailyDone != null && t.dailyRanges != null, "每日任务记录无效。");
             if (t.dailyFrom != "") Date(dates, t.dailyFrom);
             if (t.dailyUntil != "")
@@ -154,6 +217,14 @@ public sealed class Store : IDisposable
                 Date(dates, day);
                 Require(String.CompareOrdinal(last, day) < 0, "每日完成记录需要按日期排列且不重复。");
                 last = day;
+            }
+            Require(t.completionTimes != null, "完成时间记录无效。");
+            foreach (var pair in t.completionTimes)
+            {
+                Date(dates, pair.Key);
+                Require(pair.Key == t.done || t.dailyDone.BinarySearch(pair.Key, StringComparer.Ordinal) >= 0,
+                    "完成时间没有对应的完成记录。");
+                Clock(pair.Value, true);
             }
             foreach (LogItem l in t.logs)
             {
@@ -213,6 +284,7 @@ public sealed class Store : IDisposable
         int version = Field<int>(root, "version");
         if (version != 1) throw new InvalidDataException("不支持此版本的Tick 数据。");
         Db db = new Db();
+        if (root.ContainsKey("defaultProject")) db.defaultProject = Field<string>(root, "defaultProject");
         foreach (object item in Field<object[]>(root, "projects"))
         {
             var p = Obj(item);
@@ -229,10 +301,18 @@ public sealed class Store : IDisposable
                 p = Field<string>(raw, "p"), prev = Field<string>(raw, "prev"),
                 plan = Field<string>(raw, "plan"), due = Field<string>(raw, "due"),
                 done = Field<string>(raw, "done"), created = Field<string>(raw, "created"),
+                createdTime = raw.ContainsKey("createdTime") ? Field<string>(raw, "createdTime") : "",
+                planTime = raw.ContainsKey("planTime") ? Field<string>(raw, "planTime") : "",
+                dueTime = raw.ContainsKey("dueTime") ? Field<string>(raw, "dueTime") : "",
+                remindMinutes = raw.ContainsKey("remindMinutes") ? Field<int>(raw, "remindMinutes") : Todo.UseDefault,
+                reminded = raw.ContainsKey("reminded") && Field<bool>(raw, "reminded"),
                 star = Field<bool>(raw, "star"),
                 dailyFrom = raw.ContainsKey("dailyFrom") ? Field<string>(raw, "dailyFrom") : "",
                 dailyUntil = raw.ContainsKey("dailyUntil") ? Field<string>(raw, "dailyUntil") : ""
             };
+            if (raw.ContainsKey("completionTimes"))
+                foreach (var pair in Field<Dictionary<string, object>>(raw, "completionTimes"))
+                    task.completionTimes.Add(pair.Key, pair.Value as string);
             if (raw.ContainsKey("dailyDone"))
             {
                 var days = new SortedSet<string>(StringComparer.Ordinal);

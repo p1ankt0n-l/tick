@@ -55,6 +55,16 @@ public partial class Home {
             try{
                 options.UpdateLayout();
                 Capture((FrameworkElement)options.Content,"settings-dark");
+                Test(prefs.AutoUpdate && ProjectName(db.defaultProject)=="日常","defaults for updates and new tasks");
+                Test(prefs.ReminderMinutes==15,"reminder default is fifteen minutes");
+                TestSettingClick("自动更新");LoadPrefs();Test(!prefs.AutoUpdate,"opt out of updates persists");
+                TestSettingClick("自动更新");
+                var other=new Project{name="工作"};
+                db.projects.Add(other);
+                string home=db.defaultProject;
+                SetDefaultProject(other.id);store.Flush();
+                Test(store.Load().defaultProject==other.id&&DefaultProjectPicker().ToolTip.ToString()=="工作","selected default persists");
+                SetDefaultProject(home);
                 TestSettingClick("浅色");Test(!prefs.Dark,"switch light theme");
                 Capture((FrameworkElement)options.Content,"settings-light");
                 TestSettingClick("增大字号");Test(prefs.TaskSize==16,"change text size");
@@ -94,6 +104,90 @@ public partial class Home {
         await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
         return db.tasks.Single(t=>t.name==title);
     }
+    void TestTaskTimes(){
+        var original=db;
+        try{
+            db=new Db();db.EnsureDefaultProject();
+            var task=new Todo{name="复核数据",p=db.defaultProject,reminded=true,due=today,dueTime="17:00"};
+            task.MarkCreated(DateTime.Today.AddHours(8).AddMinutes(12).AddSeconds(33));
+            db.tasks.Add(task);SaveRefresh();
+            DailyTasks.Toggle(task,today,DateTime.Today.AddHours(16).AddMinutes(20).AddSeconds(17));
+            var submit=Dispatcher.InvokeAsync(()=>{
+                var dialog=OwnedWindows.Cast<Window>().Single(w=>w.IsVisible);
+                try{
+                    var panel=(FrameworkElement)dialog.Content;
+                    var labels=DeleteCheckNodes<TextBlock>(panel).Select(t=>t.Text);
+                    Test(labels.Contains(today+" 08:12:33")&&labels.Contains(today+" 16:20:17"),"task details show creation and completion");
+                    Func<string,TextBox> field=title=>DeleteCheckNodes<TextBox>(panel).Single(t=>AutomationProperties.GetName(t)==title);
+                    var save=DeleteCheckNodes<Button>(panel).Single(b=>AutomationProperties.GetName(b)=="保存");
+                    field("计划时间").Text="24:00";
+                    save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent,save));
+                    Test(dialog.IsVisible&&task.planTime=="","invalid clock cannot be saved");
+                    field("计划时间").Text="9：30";
+                    field("截止日期").Clear();
+                    field("截止时间").Text="1800";
+                    save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent,save));
+                    Test(dialog.IsVisible&&task.dueTime=="17:00"&&task.reminded,"invalid deadline leaves prior time and reminder intact");
+                    field("截止日期").Text=today;
+                    save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent,save));
+                }finally{if(dialog.IsVisible)dialog.Close();}
+            },DispatcherPriority.Background);
+            Edit(this,task);submit.Task.GetAwaiter().GetResult();
+            store.Flush();
+            var saved=store.Load().tasks.Single();
+            Test(saved.planTime=="09:30"&&saved.dueTime=="18:00"&&saved.createdTime=="08:12:33"&&!saved.reminded&&
+                saved.CompletedTime(today)=="16:20:17","normalized times survive edits and reload");
+            var capture=Dispatcher.InvokeAsync(()=>{
+                var dialog=OwnedWindows.Cast<Window>().Single(w=>w.IsVisible);
+                try{Capture((FrameworkElement)dialog.Content,"task-times");}finally{dialog.Close();}
+            },DispatcherPriority.Background);
+            Edit(this,task);capture.Task.GetAwaiter().GetResult();
+            var row=RvRows(this,RvRead(DateTime.Today,1,false),false).Single();
+            Test(DeleteCheckNodes<TextBlock>(row).Any(t=>t.Text.Contains("16:20:17")),"review shows clock for that day");
+            TestDeadlineWindow();
+        }finally{db=original;SaveRefresh();store.Flush();}
+    }
+    void TestDeadlineWindow(){
+        int lead=0;
+        var choose=Dispatcher.InvokeAsync(()=>{
+            var dialog=OwnedWindows.Cast<Window>().Single(w=>w.IsVisible);
+            try{
+                var content=(FrameworkElement)dialog.Content;
+                var field=DeleteCheckNodes<TextBox>(content).Single();
+                var button=DeleteCheckNodes<Button>(content).Single(b=>AutomationProperties.GetName(b)=="确定");
+                field.Text="0";button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent,button));
+                Test(dialog.IsVisible&&lead==0,"invalid reminder lead rejected");
+                field.Text="37";button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent,button));
+            }finally{if(dialog.IsVisible)dialog.Close();}
+        },DispatcherPriority.Background);
+        CustomReminder(this,15,value=>lead=value);
+        choose.Task.GetAwaiter().GetResult();
+        Test(lead==37,"custom reminder lead accepted");
+        var first=new Todo{name="发送周报",p=db.defaultProject,due=today,dueTime="18:00"};
+        var next=new Todo{name="整理会议材料",p=db.defaultProject,due=today,dueTime="18:22",remindMinutes=lead};
+        db.tasks.AddRange(new[]{first,next});SaveRefresh();
+        var now=DateTime.Today.AddHours(17).AddMinutes(45);
+        Hide();
+        try{
+            CheckReminders(now.AddSeconds(-1));
+            Test(reminderWindow==null,"no early reminder");
+            CheckReminders(now);reminderWindow.UpdateLayout();
+            Test(reminderWindow.IsVisible&&!reminderWindow.ShowActivated&&!IsVisible&&notices.Count==2,
+                "simultaneous reminders without activating hidden widget");
+            var body=(FrameworkElement)reminderWindow.Content;
+            Capture(body,"reminders");
+            Test(DeleteCheckNodes<TextBlock>(body).Any(t=>t.Text.Contains("还剩 37 分钟")),"remaining time on reminder");
+            CheckReminders(now.AddMinutes(1));
+            Test(notices.Count==2,"one notice per deadline");
+            DailyTasks.Toggle(first,today,now);
+            CheckReminders(now.AddMinutes(2));
+            Test(notices.Single()==next,"completion removes open reminder");
+            reminderWindow.Close();store.Flush();
+            db=store.Load();Index();
+            CheckReminders(now.AddMinutes(3));
+            Test(reminderWindow==null,"dismissal survives restart");
+        }finally{if(reminderWindow!=null)reminderWindow.Close();Show();}
+    }
     async Task TestProjectMenu(){
         var original=db;
         string savedFilter=filter;
@@ -107,6 +201,8 @@ public partial class Home {
             var next=new Todo{name="提交图表",prev=step.id,plan=Key(DateTime.Today.AddDays(1))};
             var peer=new Todo{name="核对数据",prev=root.id};
             db.tasks.AddRange(new[]{daily,root,step,next,peer});SaveRefresh();
+            db.EnsureDefaultProject();
+            string home=db.defaultProject;
             Func<Todo,MenuItem> submenu=t=>TaskMenu(work??this,t).Items.OfType<MenuItem>()
                 .Single(i=>AutomationProperties.GetName(i)=="加入项目");
             Action<Todo,string> choose=(t,label)=>{
@@ -126,7 +222,7 @@ public partial class Home {
                 }finally{if(dialog.IsVisible)dialog.Close();}
             },DispatcherPriority.Background).Task;
             await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
-            var projectId=db.projects.Single().id;
+            var projectId=db.projects.Single(p=>p.id!=home).id;
             Test(daily.p==projectId&&daily.done==today&&DailyTasks.Active(daily),"create and join a project from a completed daily task");
 
             // Lay out both menu levels without opening a popup on the desktop.
@@ -140,12 +236,15 @@ public partial class Home {
             Test(join.ActualHeight>0&&join.Items.Count==3&&join.Items.OfType<MenuItem>().All(i=>i.ActualHeight>0),
                  "project submenu renders the full list of destinations");
             Capture(menu,"task-menu");Capture(panel,"project-submenu");
-            choose(daily,"未分组");
+            choose(daily,"日常");
             await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
-            Test(daily.p==""&&daily.dailyDone.Contains(today)&&daily.logs.Count==1,"ungroup without losing progress or daily history");
-            choose(step,"未分组");
+            Test(daily.p==home&&daily.dailyDone.Contains(today)&&daily.logs.Count==1,"return to default without losing progress or daily history");
+            choose(step,"日常");
             await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
             Test(step.prev==root.id,"selecting the current group retains the previous step");
+            var existing=new Todo{name="查阅资料",p=projectId};
+            var other=new Todo{name="确认排期",p=home};
+            db.tasks.AddRange(new[]{existing,other});SaveRefresh();
             foreach(bool confirm in new[]{false,true}){
                 choose(step,"研究计划");
                 await Dispatcher.InvokeAsync(()=>{
@@ -157,13 +256,15 @@ public partial class Home {
                     }finally{if(dialog.IsVisible)dialog.Close();}
                 },DispatcherPriority.Background).Task;
                 await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
-                Test(step.prev==(confirm?"":root.id)&&step.p==(confirm?projectId:"")&&next.p==step.p&&next.prev==step.id&&
-                     root.p==""&&peer.prev==root.id&&peer.p=="",confirm?"only the selected branch moves across days":"cancel leaves the entire branch unchanged");
+                Test(step.prev==(confirm?"":root.id)&&step.p==(confirm?projectId:home)&&next.p==step.p&&next.prev==step.id&&
+                     root.p==home&&peer.prev==root.id&&peer.p==home,confirm?"only the selected branch moves across days":"cancel leaves the entire branch unchanged");
+                Test(db.tasks.SequenceEqual(confirm?new[]{daily,root,peer,next,existing,step,other}:new[]{daily,root,step,peer,next,existing,other}),
+                     confirm?"join project places the detached step after today's project tasks":"cancel preserves the original order");
             }
-            work=Sheet(this,"测试",850,588,true);filter="-";RefreshWork();
+            work=Sheet(this,"测试",850,588,true);filter=home;RefreshWork();
             choose(daily,"研究计划");
             await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
-            Test(filter=="-"&&daily.p==projectId&&!DeleteCheckNodes<FrameworkElement>(fullScroll).Any(el=>el.Tag==daily),
+            Test(filter==home&&daily.p==projectId&&!DeleteCheckNodes<FrameworkElement>(fullScroll).Any(el=>el.Tag==daily),
                  "moving from the full list preserves and refreshes the current filter");
             store.Flush();
             var saved=store.Load().tasks.ToDictionary(t=>t.id);
@@ -176,7 +277,7 @@ public partial class Home {
             work=null;fullScroll=null;
             db.projects.Add(new Project{name="空项目"});
             var manage=MainMenu().Items.OfType<MenuItem>().Single(i=>AutomationProperties.GetName(i)=="管理项目");
-            Test(manage.Items.Count==2,"project management includes empty projects");
+            Test(manage.Items.Count==3,"project management includes empty projects");
             var entry=manage.Items.OfType<MenuItem>().Single(i=>AutomationProperties.GetName(i)=="研究计划");
             entry.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent,entry));
             await Dispatcher.InvokeAsync(()=>{
@@ -184,7 +285,7 @@ public partial class Home {
                 try{
                     var input=DeleteCheckNodes<TextBox>((DependencyObject)editor.Content).Single();
                     input.Text="空项目";click(editor,"保存");
-                    Test(editor.IsVisible&&db.projects.First().name=="研究计划","duplicate name leaves editor open");
+                    Test(editor.IsVisible&&ProjectName(projectId)=="研究计划","duplicate name leaves editor open");
                     input.Text="实验计划";click(editor,"保存");
                 }finally{if(editor.IsVisible)editor.Close();}
             },DispatcherPriority.Background).Task;
@@ -217,12 +318,125 @@ public partial class Home {
                 var data=store.Load();
                 var tasks=data.tasks.ToDictionary(t=>t.id);
                 Test(data.projects.Any(p=>p.id==projectId)!=confirm&&filter==(confirm?"":projectId)&&
-                     tasks[daily.id].p==filter&&tasks[step.id].p==filter&&tasks[next.id].p==filter&&
+                     tasks[daily.id].p==(confirm?home:projectId)&&tasks[step.id].p==tasks[daily.id].p&&tasks[next.id].p==tasks[step.id].p&&
                      tasks[daily.id].logs.Count==1&&tasks[daily.id].dailyDone.Contains(today)&&tasks[next.id].prev==step.id,
                      confirm?"deleted project keeps tasks, logs, daily history and links":"cancel preserves project and all assignments");
             }
         }finally{
             work=null;fullScroll=null;filter=savedFilter;db=original;SaveRefresh();store.Flush();
+        }
+    }
+    async Task TestPreviousMenu(){
+        var original=db;
+        string savedPage=page,savedProject=project,savedFilter=filter;
+        try{
+            db=new Db();
+            var p=new Project{name="项目周报"};
+            var other=new Project{name="组会"};
+            db.projects.AddRange(new[]{p,other});
+            var yesterday=Key(DateTime.Today.AddDays(-1));
+            var tomorrow=Key(DateTime.Today.AddDays(1));
+            var start=new Todo{name="汇总数据",p=p.id};
+            var done=new Todo{name="确认范围",p=p.id,plan=yesterday,done=yesterday};
+            var task=new Todo{name="绘制图表",p=p.id,star=true,due=tomorrow};
+            task.logs.Add(new LogItem{text="已选定配色"});
+            var child=new Todo{name="核对图例",p=p.id,prev=task.id};
+            var leaf=new Todo{name="发送周报",p=p.id,prev=child.id,plan=tomorrow};
+            var outside=new Todo{name="外部任务",p=other.id};
+            var daily=new Todo{name="检查邮件",p=p.id};
+            var repeat=new Todo{name="回复邮件",p=p.id};
+            var future=new Todo{name="处理附件",p=p.id};
+            DailyTasks.Enable(daily,today,today);DailyTasks.Enable(repeat,today,today);
+            DailyTasks.Enable(future,tomorrow,today);
+            db.tasks.AddRange(new[]{task,child,leaf,start,done,outside,daily,repeat,future});
+            SaveRefresh();
+            Func<Todo,MenuItem> submenu=t=>TaskMenu(work??this,t).Items.OfType<MenuItem>()
+                .Single(i=>AutomationProperties.GetName(i)=="连接上一步");
+            Func<MenuItem,string,MenuItem> option=(m,label)=>m.Items.OfType<MenuItem>()
+                .Single(i=>AutomationProperties.GetName(i).StartsWith(label,StringComparison.Ordinal));
+            Action<MenuItem> click=i=>i.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent,i));
+            var before=submenu(task);
+            Test(before.Items.Count==2&&option(before,start.name).IsEnabled&&option(before,done.name).IsEnabled,
+                 "only existing compatible tasks in this project, excluding self and later steps across days");
+            Test(!submenu(done).Items.OfType<MenuItem>().Single().IsEnabled&&
+                 !submenu(outside).Items.OfType<MenuItem>().Single().IsEnabled,
+                 "completed tasks cannot wait on open tasks and empty projects show a disabled hint");
+            foreach(var invalid in new[]{task,child,leaf,outside,daily})ConnectPrevious(task,invalid.id);
+            Test(task.prev=="","direct links revalidate project, recurrence and cycles before saving");
+            click(option(before,start.name));
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            Test(task.prev==start.id&&Waiting(task)&&!ToggleTask(task,this)&&Depth(task)==1&&Depth(child)==2&&
+                 db.tasks.IndexOf(task)==db.tasks.IndexOf(start)+1,"connecting an existing branch indents and locks it");
+            store.Flush();
+            var saved=store.Load().tasks.Single(t=>t.id==task.id);
+            Test(saved.prev==start.id&&saved.star&&saved.due==tomorrow&&saved.logs.Single().text=="已选定配色",
+                 "connecting saves the link without replacing the task or its progress");
+
+            var linked=submenu(task);
+            var size=new Size(520,520);
+            var menu=(ContextMenu)linked.Parent;
+            menu.Measure(size);menu.Arrange(new Rect(menu.DesiredSize));
+            var popup=(System.Windows.Controls.Primitives.Popup)linked.Template.FindName("PART_Popup",linked);
+            var panel=(FrameworkElement)popup.Child;
+            panel.Measure(size);panel.Arrange(new Rect(panel.DesiredSize));
+            Test(linked.Items[0]==option(linked,start.name)&&linked.Items.OfType<MenuItem>().All(i=>i.ActualHeight>0),
+                 "current parent is first in the rendered submenu");
+            Capture(panel,"previous-submenu");
+            work=Sheet(this,"测试",850,588,true);page="清单";filter=project=p.id;RefreshWork();
+            click(option(submenu(task),done.name));
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            Test(task.prev==done.id&&!Waiting(task)&&Depth(task)==0&&filter==p.id&&task.plan==today&&child.prev==task.id,
+                 "relink from the full list to a finished task on another day without rescheduling");
+            page="导图";RefreshWork();
+            var graph=activeGraph;
+            click(option(graph.PreviousMenu(task),"解除关联"));
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            Test(activeGraph!=graph&&task.prev==""&&child.prev==task.id&&leaf.prev==child.id&&Depth(child)==1,
+                 "unlink from the graph refreshes it and preserves the subtree");
+            work=null;activeGraph=null;fullScroll=null;
+            var dailyChoices=submenu(repeat);
+            Test(dailyChoices.Items.Count==1&&option(dailyChoices,daily.name).IsEnabled,
+                 "daily menu only includes daily predecessors on the same occurrence date");
+            click(option(dailyChoices,daily.name));
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            Test(Waiting(repeat)&&ToggleTask(daily,this)&&!Waiting(repeat),"daily predecessor unlocks its task");
+            for(int i=0;i<35;i++)db.tasks.Add(new Todo{p=p.id,name="备选 "+i});
+            SaveRefresh();
+            click(option(submenu(task),"搜索全部"));
+            await Dispatcher.InvokeAsync(()=>{
+                var dialog=OwnedWindows.Cast<Window>().Single(w=>w.IsVisible);
+                try{
+                    var body=(FrameworkElement)dialog.Content;
+                    var input=DeleteCheckNodes<TextBox>(body).Single();
+                    input.Text=outside.name;
+                    Test(DeleteCheckNodes<TextBlock>(body).Any(b=>b.Text=="没有匹配项。"),"search stays inside the project");
+                    input.Text=start.name;
+                    var match=DeleteCheckNodes<Button>(body).Single(b=>AutomationProperties.GetName(b).StartsWith(start.name));
+                    match.RaiseEvent(new RoutedEventArgs(Button.ClickEvent,match));
+                }finally{if(dialog.IsVisible)dialog.Close();}
+            },DispatcherPriority.Background).Task;
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            store.Flush();
+            var preview=submenu(task);
+            Test(store.Load().tasks.Single(t=>t.id==task.id).prev==start.id&&holds==0&&
+                 preview.Items[0]==option(preview,start.name)&&option(preview,"解除关联").IsEnabled,
+                 "search can link an older task and pins the current predecessor above the preview limit");
+            var archived=new Todo{name="归档资料",p=p.id,done=today};
+            var loose=new Todo{name="买信封"};
+            var letter=new Todo{name="寄信"};
+            db.tasks.AddRange(new[]{archived,loose,letter});SaveRefresh();
+            click(option(submenu(archived),done.name));
+            click(option(submenu(letter),loose.name));
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            store.Flush();
+            var restored=store.Load().tasks.ToDictionary(t=>t.id);
+            Test(restored[archived.id].prev==done.id&&restored[archived.id].done==today,
+                 "a completed task can follow a completed task without losing its completion date");
+            Test(restored[letter.id].prev==loose.id&&submenu(loose).Items.OfType<MenuItem>().All(i=>!i.IsEnabled),
+                 "ungrouped tasks can only link within their own group and cannot create a cycle");
+        }finally{
+            work=null;activeGraph=null;fullScroll=null;page=savedPage;project=savedProject;filter=savedFilter;
+            db=original;SaveRefresh();store.Flush();
         }
     }
     async Task TestPeerActions(){
@@ -451,6 +665,9 @@ public partial class Home {
             Test(!ShowInTaskbar,"no taskbar entry");
             await TestDeleteMenu();
             await TestProjectMenu();
+            await TestPreviousMenu();
+            TestTaskTimes();
+            TestProjectPlacement();
             TestTreeAndDaily();
             await TestPeerActions();
             TestPartialBranches();
@@ -486,11 +703,12 @@ public partial class Home {
             Index();RepaintList();
             Capture(shell,"locked-dark");Theme();Capture(shell,"locked-light");Theme();
             db=new Db();Index();RepaintList();
+            db.EnsureDefaultProject();
             foreach(var title in new[]{"进行推进系统测试","验证航线计算结果","检查燃料箱","复核测试报告","更新任务清单"}){
                 Write();quick.Text=title;Submit();
             }
             var t=db.tasks.First();ToggleTask(t,this);
-            foreach(var title in new[]{"确认排期","查阅邮件"})db.tasks.Add(new Todo{name=title,plan=Key(DateTime.Today.AddDays(-1))});
+            foreach(var title in new[]{"确认排期","查阅邮件"})db.tasks.Add(new Todo{name=title,p=db.defaultProject,plan=Key(DateTime.Today.AddDays(-1))});
             SaveRefresh();UpdateLayout();
             Test(scroll.ScrollableHeight<1,"five regular tasks plus carry fit");
             Capture(shell,"dark");Theme();Capture(shell,"light");

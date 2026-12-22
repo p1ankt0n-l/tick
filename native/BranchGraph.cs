@@ -17,6 +17,7 @@ public sealed class BranchGraph : Grid
     private readonly Surface surface;
     private readonly Button progress, scale;
     private readonly Brush card, line, text, hover, accent;
+    internal Func<Todo, MenuItem> PreviousMenu { get; set; }
 
     public BranchGraph(Db data, string projectId, bool isDark, Action<Todo> edit,
                        Action<Todo> addNext, Action<Todo> toggle,
@@ -223,7 +224,7 @@ public sealed class BranchGraph : Grid
             cachedTip = null;
             ToolTip = null;
             var p = data.projects.FirstOrDefault(a => a.id == project);
-            rootLabel = p == null ? "未分组" : p.name;
+            rootLabel = p == null ? "" : p.name;
             var root = new Item { W = 151, H = 72 };
             var lookup = new Dictionary<string, Item>();
             var list = new List<Item>();
@@ -404,10 +405,11 @@ public sealed class BranchGraph : Grid
                                      n.W - 58, false, 2);
                     if (n.Done) name.SetTextDecorations(TextDecorations.Strikethrough);
                     dc.DrawText(name, new Point(41, 31 - name.Height / 2));
-                    string status = n.Done ? "已完成" : n.Waiting ? "等待前一步" :
+                    string status = n.Done ? "已完成" : n.Waiting ? "等待上一步" :
                         (t.logs != null && t.logs.Count > 0 ? "进行中" : "待办");
                     if (n.Carried) status = status == "待办" ? "顺延" : "顺延 · " + status;
-                    string detail = status + "   " + Day(n.Done ? t.done : t.plan);
+                    string time = n.Done ? t.CompletedTime(t.done) : t.planTime;
+                    string detail = status + "   " + Todo.Stamp(Day(n.Done ? t.done : t.plan), time.Length > 5 ? time.Substring(0, 5) : time);
                     if (n.Entries == null && t.logs != null && t.logs.Count > 0)
                         detail += "   " + t.logs.Count + " 条进展";
                     dc.DrawText(Label(detail, 11.5, n.Carried ? carriedColor : quiet, n.W - 54, false, 1),
@@ -550,8 +552,9 @@ public sealed class BranchGraph : Grid
             string tip = null;
             if (node != null) {
                 if (Zoom < .26) tip = "点按放大";
-                else if (part == 1) tip = node.Done ? "撤销完成" : node.Waiting ? "请先完成前一步" : "标为完成";
+                else if (part == 1) tip = node.Done ? "撤销完成" : node.Waiting ? "请先完成上一步" : "标为完成";
                 else if (part == 2) tip = node.Task == null ? "添加顶级任务" :
+                    owner.PreviousMenu != null ? "添加同级任务、添加下一步或连接上一步" :
                     addPeer == null ? "添加下一步" : addNext == null ? "添加同级任务" : "添加同级任务或添加下一步";
                 else tip = node.Task.name;
             }
@@ -636,6 +639,7 @@ public sealed class BranchGraph : Grid
             menu.Template = new ControlTemplate(typeof(ContextMenu)) { VisualTree = frame };
             Choice(menu, n.Task, "添加同级任务", "M2 8H5V3H9 M5 8V13H9 M12 3H15 M12 13H15", addPeer);
             Choice(menu, n.Task, "添加下一步", "M2 8H15 M10 3L15 8L10 13", addNext);
+            if (owner.PreviousMenu != null) menu.Items.Add(owner.PreviousMenu(n.Task));
             menu.Closed += delegate { if (choices == menu) choices = null; };
             choices = menu;
             menu.IsOpen = true;

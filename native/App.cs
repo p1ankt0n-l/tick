@@ -11,15 +11,16 @@ using System.Web.Script.Serialization;
 using System.Threading;
 using Microsoft.Win32;
 using Forms = System.Windows.Forms;
-[assembly:AssemblyVersion("2.4.4.0")]
+[assembly:AssemblyVersion("2.5.0.0")]
 [assembly:AssemblyProduct("Tick")]
 [assembly:System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 [assembly:AssemblyTitle("Tick")]
 [assembly:AssemblyDescription("Tick · 桌面待办")]
 public class Prefs {
-    public bool Dark=true,Pin=true,AutoDock=true;
+    public bool Dark=true,Pin=true,AutoDock=true,AutoUpdate=true;
     public int TaskSize=15;
     public int QuickAdd=0;
+    public int ReminderMinutes=15;
     public double X=double.NaN,Y=double.NaN,W=284,H=339;
     public string Side="";
 }
@@ -37,6 +38,7 @@ public static class App {
         tag+=".wpfqa";
 #endif
         bool first;
+        bool restart=false;
         using(var mutex=new Mutex(true,tag,out first)){
             if(!first){PostMessage(new IntPtr(0xffff),ShowMessage,IntPtr.Zero,IntPtr.Zero);return;}
             try{
@@ -54,8 +56,14 @@ public static class App {
                 using(var store=new Store(Root)){
                     var w=new Home(store);app.MainWindow=w;
                     app.Run(w);
+                    restart=w.RestartForUpdate;
                 }
             }catch(Exception ex){Fail(ex);}
+        }
+        // Release the single-instance mutex before launching the replacement.
+        if(restart){
+            try{Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location){UseShellExecute=false});}
+            catch(Exception ex){MessageBox.Show("更新已安装，请重新打开 Tick。\n"+ex.Message,"Tick");}
         }
     }
     static void Fail(Exception ex){
@@ -83,9 +91,11 @@ public partial class Home : Window {
     static string Key(DateTime d){return d.ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);}
     internal Home(Store storage){
         store=storage;db=storage.Load();
-        if(DailyTasks.Roll(db,today))store.Save(db);
+        bool migrated=db.EnsureDefaultProject();
+        if(DailyTasks.Roll(db,today)||migrated)store.Save(db);
         LoadPrefs();
         prefs.TaskSize=Math.Max(12,Math.Min(20,prefs.TaskSize));
+        if(prefs.ReminderMinutes<Todo.ReminderOff||prefs.ReminderMinutes>Todo.MaxLead)prefs.ReminderMinutes=15;
         Title="Tick";FontFamily=Face;FontSize=BodySize;
         ShowInTaskbar=false;
         WindowStyle=WindowStyle.None;AllowsTransparency=true;Background=System.Windows.Media.Brushes.Transparent;
@@ -116,17 +126,24 @@ public partial class Home : Window {
 #else
             InstallTray();
             InstallQuick();
+            CheckReminders(DateTime.Now);
             if(store.Recovered)Flash("已从最近的备份恢复");
 #endif
         };
         periodic.Interval=TimeSpan.FromSeconds(5);
         periodic.Tick+=(s,e)=>{
+#if !CHECK
+            if(prefs.AutoUpdate&&DateTime.UtcNow>=nextCheck)CheckUpdates(false);
+#endif
             if(store.LastError!=null&&hint=="")Flash("保存失败，请检查磁盘空间");
             if(today!=Key(DateTime.Today)){
                 today=Key(DateTime.Today);
                 if(DailyTasks.Roll(db,today))store.Save(db);
                 Index();RepaintList();RefreshWork();
             }
+#if !CHECK
+            CheckReminders(DateTime.Now);
+#endif
         };
         periodic.Start();
         hintClock.Interval=TimeSpan.FromSeconds(2.25);
@@ -140,6 +157,7 @@ public partial class Home : Window {
             periodic.Stop();hintClock.Stop();
             if(dock!=null)dock.Dispose();
             if(trayPopup!=null)trayPopup.Close();
+            if(reminderWindow!=null)reminderWindow.Close();
             if(tray!=null){tray.Visible=false;tray.Dispose();}
             if(trayArt!=null)trayArt.Dispose();
         };
@@ -199,8 +217,8 @@ public partial class Home : Window {
         catch{Flash("无法保存窗口设置");}
     }
     void Index(){index=new Dictionary<string,Todo>();foreach(var t in db.tasks)index[t.id]=t;ArrangeSteps();}
-    void SaveRefresh(){
-        DailyTasks.Roll(db,Key(DateTime.Today));Index();store.Save(db);RepaintList();RefreshWork();
+    void SaveRefresh(string focusNode=null){
+        DailyTasks.Roll(db,Key(DateTime.Today));Index();store.Save(db);RepaintList();RefreshWork(focusNode);
     }
     bool Startup(){
         using(var run=Registry.CurrentUser.OpenSubKey(runKey))return run!=null&&String.Equals(run.GetValue("Daybranch") as string,"\""+Exe+"\" --compact",StringComparison.OrdinalIgnoreCase);
@@ -224,7 +242,10 @@ public partial class Home : Window {
             var next=Store.Decode(File.ReadAllText(file.FileName));
             if(!Ask(owner,"恢复备份","所选备份有 "+next.tasks.Count+" 条任务。当前数据会另存一份，再由备份替换。是否继续？"))return;
             File.WriteAllText(App.FileAt("before-import-"+DateTime.Now.Ticks+".json"),Store.Encode(db));
-            db=next;project="";SaveRefresh();SettingsMessage("已导入备份");
+            next.EnsureDefaultProject();
+            db=next;project=filter="";SaveRefresh();
+            if(options!=null)BuildSettings();
+            SettingsMessage("已导入备份");
         }finally{Hold(-1);}
     }
 }

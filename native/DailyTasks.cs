@@ -84,6 +84,11 @@ public static class DailyTasks
 
     public static void Toggle(Todo t, string today)
     {
+        Toggle(t, today, DateTime.Now);
+    }
+
+    internal static void Toggle(Todo t, string today, DateTime now)
+    {
         if (Active(t))
         {
             Refresh(t, today);
@@ -94,11 +99,13 @@ public static class DailyTasks
             // If today's checked item was just converted to a one-off task,
             // undo the same completion in history as well.
             t.dailyDone.Remove(t.done);
+            t.completionTimes.Remove(t.done);
             t.done = "";
         }
         else
         {
             t.done = today;
+            t.completionTimes[today] = now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
             if (Active(t)) Remember(t, today);
         }
     }

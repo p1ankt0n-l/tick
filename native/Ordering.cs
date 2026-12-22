@@ -18,6 +18,10 @@ public partial class Home {
     // Pin today's series in the list views without moving its stored project order.
     const int DailyGroup=-1;
     bool PinnedDaily(Todo t){return DailyTasks.Active(t)&&t.plan==today;}
+    static string ListDay(Todo t){return t.done!=""?t.done:t.plan;}
+    static bool SameDayGroup(Todo a,Todo b){
+        return ListDay(a)==ListDay(b)&&DailyTasks.Active(a)==DailyTasks.Active(b);
+    }
     int AllSection(Todo t){
         Todo root;int section;
         if(roots.TryGetValue(t.id,out root)&&sections.TryGetValue(root.id,out section))return section;
@@ -70,6 +74,15 @@ public partial class Home {
         int depth=Depth(db.tasks[start]),end=start+1;
         while(end<db.tasks.Count&&Depth(db.tasks[end])>depth)end++;
         return end;
+    }
+    // Only position the incoming branch. A refresh must preserve manual ordering.
+    void PlaceWithProject(Todo task,HashSet<string> moving=null){
+        if(task.p==""||SameParent(task)!="")return;
+        var last=db.tasks.FindLast(t=>t!=task&&t.p==task.p&&SameDayGroup(t,task)&&
+            (moving==null||!moving.Contains(t.id)));
+        if(last==null)return;
+        Todo root;
+        ReorderEntry(task,roots.TryGetValue(last.id,out root)?root:last,true);
     }
     void ReorderEntry(Todo source,Todo target,bool after){
         if(source==null||target==null||source==target||SameParent(source)!=SameParent(target)||
