@@ -80,6 +80,35 @@ public partial class Home : Window
             Test(items.Children.OfType<FrameworkElement>().Select(el => el.Tag).OfType<Todo>()
                 .Take(3).SequenceEqual(new[] { daily, repeat, otherDaily }),
                 "daily additions join the right project within the pinned group");
+
+            db = new Db { defaultProject = p.id };
+            db.projects.AddRange(new[] { p, q });
+            db.tasks.Add(other);
+            SaveRefresh();
+            var chooseParent = Dispatcher.InvokeAsync(() => {
+                var dialog = OwnedWindows.Cast<Window>().Single(w => w.IsVisible);
+                try {
+                    var panel = (FrameworkElement)dialog.Content;
+                    DeleteCheckNodes<TextBox>(panel).Single(t => AutomationProperties.GetName(t) == "任务名称").Text = "整理议程";
+                    var buttons = DeleteCheckNodes<Button>(panel);
+                    var before = buttons.Single(b => DeleteCheckNodes<TextBlock>(b).Any(t => t.Text == "未连接"));
+                    before.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, before));
+                    var choice = before.ContextMenu.Items.OfType<MenuItem>().Single(i => AutomationProperties.GetName(i).StartsWith(other.name));
+                    choice.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, choice));
+                    Dispatcher.Invoke(() => {}, DispatcherPriority.Background);
+                    var labels = DeleteCheckNodes<TextBlock>(panel).Select(t => t.Text);
+                    Test(labels.Contains(q.name) && labels.Contains(other.name) && !labels.Contains(p.name),
+                         "choosing a predecessor updates the draft project before saving");
+                    var save = buttons.Single(b => AutomationProperties.GetName(b) == "添加");
+                    save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, save));
+                } finally { if (dialog.IsVisible) dialog.Close(); }
+            }, DispatcherPriority.Background);
+            NewTask(this, date);
+            chooseParent.Task.GetAwaiter().GetResult();
+            store.Flush();
+            var linked = store.Load().tasks.Single(t => t.name == "整理议程");
+            Test(linked.p == q.id && linked.prev == other.id && db.defaultProject == p.id,
+                 "new task saves in the predecessor's project without changing the default");
         }
         finally
         {

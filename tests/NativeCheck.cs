@@ -334,6 +334,7 @@ public partial class Home {
             var p=new Project{name="项目周报"};
             var other=new Project{name="组会"};
             db.projects.AddRange(new[]{p,other});
+            db.defaultProject=p.id;
             var yesterday=Key(DateTime.Today.AddDays(-1));
             var tomorrow=Key(DateTime.Today.AddDays(1));
             var start=new Todo{name="汇总数据",p=p.id};
@@ -356,13 +357,13 @@ public partial class Home {
                 .Single(i=>AutomationProperties.GetName(i).StartsWith(label,StringComparison.Ordinal));
             Action<MenuItem> click=i=>i.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent,i));
             var before=submenu(task);
-            Test(before.Items.Count==2&&option(before,start.name).IsEnabled&&option(before,done.name).IsEnabled,
-                 "only existing compatible tasks in this project, excluding self and later steps across days");
-            Test(!submenu(done).Items.OfType<MenuItem>().Single().IsEnabled&&
-                 !submenu(outside).Items.OfType<MenuItem>().Single().IsEnabled,
-                 "completed tasks cannot wait on open tasks and empty projects show a disabled hint");
-            foreach(var invalid in new[]{task,child,leaf,outside,daily})ConnectPrevious(task,invalid.id);
-            Test(task.prev=="","direct links revalidate project, recurrence and cycles before saving");
+            Test(before.Items.Count==3&&option(before,start.name).IsEnabled&&option(before,done.name).IsEnabled&&
+                 before.Items[2]==option(before,outside.name)&&AutomationProperties.GetName((MenuItem)before.Items[2]).Contains(other.name),
+                 "compatible tasks show their projects, local first, excluding self and later steps across days");
+            Test(!submenu(done).Items.OfType<MenuItem>().Single().IsEnabled,
+                 "completed tasks cannot wait on open tasks from any project");
+            foreach(var invalid in new[]{task,child,leaf,daily})ConnectPrevious(this,task,invalid.id);
+            Test(task.prev=="","direct links revalidate recurrence and cycles before saving");
             click(option(before,start.name));
             await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
             Test(task.prev==start.id&&Waiting(task)&&!ToggleTask(task,this)&&Depth(task)==1&&Depth(child)==2&&
@@ -382,12 +383,27 @@ public partial class Home {
             Test(linked.Items[0]==option(linked,start.name)&&linked.Items.OfType<MenuItem>().All(i=>i.ActualHeight>0),
                  "current parent is first in the rendered submenu");
             Capture(panel,"previous-submenu");
+            Write();quick.Text="准备讲稿";Submit();
+            var added=db.tasks.Single(t=>t.name=="准备讲稿");
             work=Sheet(this,"测试",850,588,true);page="清单";filter=project=p.id;RefreshWork();
             click(option(submenu(task),done.name));
             await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
             Test(task.prev==done.id&&!Waiting(task)&&Depth(task)==0&&filter==p.id&&task.plan==today&&child.prev==task.id,
                  "relink from the full list to a finished task on another day without rescheduling");
-            page="导图";RefreshWork();
+            click(option(submenu(added),outside.name));
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            store.Flush();
+            var moved=store.Load().tasks.Single(t=>t.id==added.id);
+            Test(moved.prev==outside.id&&moved.p==other.id&&db.defaultProject==p.id&&Depth(added)==1&&
+                 filter==other.id&&DeleteCheckNodes<FrameworkElement>(fullScroll).Any(el=>el.Tag==added),
+                 "quick entry follows the selected predecessor and stays visible in the destination list");
+            page="导图";project=other.id;RefreshWork();
+            click(option(activeGraph.PreviousMenu(added),"解除关联"));
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            Test(added.prev==""&&added.p==other.id,"unlinking keeps the inherited project");
+            click(option(activeGraph.PreviousMenu(added),start.name));
+            await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+            Test(project==p.id&&added.p==p.id&&added.prev==start.id,"graph follows the step into its new project");
             var graph=activeGraph;
             click(option(graph.PreviousMenu(task),"解除关联"));
             await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
@@ -402,28 +418,50 @@ public partial class Home {
             Test(Waiting(repeat)&&ToggleTask(daily,this)&&!Waiting(repeat),"daily predecessor unlocks its task");
             for(int i=0;i<35;i++)db.tasks.Add(new Todo{p=p.id,name="备选 "+i});
             SaveRefresh();
-            click(option(submenu(task),"搜索全部"));
-            await Dispatcher.InvokeAsync(()=>{
+            Func<string,Task> selectResult=keyword=>Dispatcher.InvokeAsync(()=>{
                 var dialog=OwnedWindows.Cast<Window>().Single(w=>w.IsVisible);
                 try{
                     var body=(FrameworkElement)dialog.Content;
                     var input=DeleteCheckNodes<TextBox>(body).Single();
-                    input.Text=outside.name;
-                    Test(DeleteCheckNodes<TextBlock>(body).Any(b=>b.Text=="没有匹配项。"),"search stays inside the project");
-                    input.Text=start.name;
-                    var match=DeleteCheckNodes<Button>(body).Single(b=>AutomationProperties.GetName(b).StartsWith(start.name));
+                    input.Text=keyword;
+                    var match=DeleteCheckNodes<Button>(body).Single(b=>AutomationProperties.GetName(b).Contains(keyword));
+                    if(keyword==other.name)Test(AutomationProperties.GetName(match).StartsWith(outside.name),
+                        "search finds predecessors by project beyond the menu preview");
                     match.RaiseEvent(new RoutedEventArgs(Button.ClickEvent,match));
                 }finally{if(dialog.IsVisible)dialog.Close();}
             },DispatcherPriority.Background).Task;
+            click(option(submenu(task),"搜索全部"));
+            await selectResult(start.name);
             await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
             store.Flush();
             var preview=submenu(task);
             Test(store.Load().tasks.Single(t=>t.id==task.id).prev==start.id&&holds==0&&
                  preview.Items[0]==option(preview,start.name)&&option(preview,"解除关联").IsEnabled,
                  "search can link an older task and pins the current predecessor above the preview limit");
+            foreach(bool confirm in new[]{false,true}){
+                click(option(submenu(task),"搜索全部"));
+                await selectResult(other.name);
+                await Dispatcher.InvokeAsync(()=>{
+                    var dialog=OwnedWindows.Cast<Window>().Single(w=>w.IsVisible);
+                    try{
+                        var body=(DependencyObject)dialog.Content;
+                        Test(DeleteCheckNodes<TextBlock>(body).Any(t=>t.Text.Contains(other.name)&&t.Text.Contains("2 个后续步骤")),
+                             "relink confirmation explains project and affected steps");
+                        var button=DeleteCheckNodes<Button>(body).Single(b=>AutomationProperties.GetName(b)==(confirm?"确定":"取消"));
+                        button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent,button));
+                    }finally{if(dialog.IsVisible)dialog.Close();}
+                },DispatcherPriority.Background).Task;
+                await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle).Task;
+                store.Flush();
+                var steps=store.Load().tasks.ToDictionary(t=>t.id);
+                Test(steps[task.id].prev==(confirm?outside.id:start.id)&&steps[task.id].logs.Count==1&&
+                     steps[child.id].prev==task.id&&steps[leaf.id].prev==child.id&&steps[start.id].p==p.id&&
+                     new[]{task,child,leaf}.All(t=>steps[t.id].p==(confirm?other.id:p.id)),
+                     confirm?"cross-project relink moves the entire branch across dates":"cancel preserves the original link and branch");
+            }
             var archived=new Todo{name="归档资料",p=p.id,done=today};
-            var loose=new Todo{name="买信封"};
-            var letter=new Todo{name="寄信"};
+            var loose=new Todo{name="买信封",p=p.id};
+            var letter=new Todo{name="寄信",p=p.id};
             db.tasks.AddRange(new[]{archived,loose,letter});SaveRefresh();
             click(option(submenu(archived),done.name));
             click(option(submenu(letter),loose.name));
@@ -432,8 +470,9 @@ public partial class Home {
             var restored=store.Load().tasks.ToDictionary(t=>t.id);
             Test(restored[archived.id].prev==done.id&&restored[archived.id].done==today,
                  "a completed task can follow a completed task without losing its completion date");
-            Test(restored[letter.id].prev==loose.id&&submenu(loose).Items.OfType<MenuItem>().All(i=>!i.IsEnabled),
-                 "ungrouped tasks can only link within their own group and cannot create a cycle");
+            Test(restored[letter.id].prev==loose.id&&submenu(loose).Items.OfType<MenuItem>()
+                 .All(i=>!AutomationProperties.GetName(i).StartsWith(letter.name)),
+                 "a linked task cannot be selected as its own ancestor");
         }finally{
             work=null;activeGraph=null;fullScroll=null;page=savedPage;project=savedProject;filter=savedFilter;
             db=original;SaveRefresh();store.Flush();

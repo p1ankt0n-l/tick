@@ -26,6 +26,12 @@ public partial class Home : Window {
     }
     void RefreshWork(string focusNode=null){
         if(work==null)return;
+        // Keep a newly linked step visible when its predecessor belongs to another project.
+        Todo linked;
+        if(focusNode!=null&&index.TryGetValue(focusNode,out linked)&&linked.prev!=""){
+            if(page=="导图")project=linked.p;
+            if(page=="清单"&&filter!="")filter=linked.p;
+        }
         activeGraph=null;
         work.Background=paper;work.Foreground=ink;TitleBar(work);
         var panel=new DockPanel{Margin=new Thickness(20,14,20,20)};

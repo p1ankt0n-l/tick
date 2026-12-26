@@ -149,7 +149,12 @@ public partial class Home : Window
     {
         var menu = MenuShell();
         FillPicker(owner, menu, caption, choices, current, select);
+#if CHECK
+        // Let the hidden QA dialog exercise the menu without taking mouse capture.
+        anchor.ContextMenu = menu;
+#else
         Pop(menu, anchor);
+#endif
     }
 
     // Both selectors and submenus limit the number of live WPF controls.
@@ -173,6 +178,7 @@ public partial class Home : Window
                 var scroll = Scroll(items);
                 panel.Children.Add(scroll);
                 int offset = 0;
+                string picked = null;
                 Action refresh = null;
                 refresh = () => {
                     var q = input.Text.Trim();
@@ -182,7 +188,7 @@ public partial class Home : Window
                     foreach (var entry in matches.Take(30)) {
                         var v = entry;
                         var b = Hit(Txt(EdShort(v.Value, 90), 13, v.Key == current ? sky : ink),
-                                    () => { select(v.Key); w.Close(); }, EdShort(v.Value, 150), 34);
+                                    () => { picked = v.Key; w.Close(); }, EdShort(v.Value, 150), 34);
                         b.Padding = T(9);
                         b.HorizontalContentAlignment = HorizontalAlignment.Left;
                         items.Children.Add(b);
@@ -196,6 +202,8 @@ public partial class Home : Window
                 w.Content = panel;
                 w.Loaded += (s, e) => input.Focus();
                 Dialogue(w);
+                // A cross-project selection can open its own confirmation dialog.
+                if (picked != null) select(picked);
             }, false, sky);
         }
     }
@@ -212,33 +220,36 @@ public partial class Home : Window
         return ids;
     }
 
-    static bool ValidPrevious(Todo task, Todo parent, string pid, HashSet<string> branch)
+    static bool ValidPrevious(Todo task, Todo parent, HashSet<string> branch)
     {
-        return parent.p == pid && !branch.Contains(parent.id) && (task.done == "" || parent.done != "");
+        return !branch.Contains(parent.id) && (task.done == "" || parent.done != "");
     }
 
     // The editor can change the schedule in the same save. A direct link must
     // already be compatible without changing either task's dates or recurrence.
     static bool CanConnect(Todo task, Todo parent, HashSet<string> branch)
     {
-        return ValidPrevious(task, parent, task.p, branch) &&
+        return ValidPrevious(task, parent, branch) &&
                DailyTasks.Active(task) == DailyTasks.Active(parent) &&
                (!DailyTasks.Active(task) || task.plan == parent.plan);
     }
 
-    static KeyValuePair<string, string> PreviousChoice(Todo t)
+    KeyValuePair<string, string> PreviousChoice(Todo t)
     {
-        var label = t.name + "  ·  " + (t.done == "" ? t.plan : "已完成 " + t.done);
+        var label = t.name + "  ·  " + ProjectName(t.p) + "  ·  " + (t.done == "" ? t.plan : "已完成 " + t.done);
         return new KeyValuePair<string, string>(t.id, label);
     }
 
-    IEnumerable<KeyValuePair<string, string>> PreviousChoices(string current, Func<Todo, bool> allowed)
+    IEnumerable<KeyValuePair<string, string>> PreviousChoices(string current, string pid, Func<Todo, bool> allowed)
     {
         Todo parent;
         if (index.TryGetValue(current, out parent) && allowed(parent)) yield return PreviousChoice(parent);
-        for (int i = db.tasks.Count - 1; i >= 0; i--) {
-            var t = db.tasks[i];
-            if (t.id != current && allowed(t)) yield return PreviousChoice(t);
+        // Keep the current project first without sorting the entire list for the menu preview.
+        foreach (bool local in new[] { true, false }) {
+            for (int i = db.tasks.Count - 1; i >= 0; i--) {
+                var t = db.tasks[i];
+                if ((t.p == pid) == local && t.id != current && allowed(t)) yield return PreviousChoice(t);
+            }
         }
     }
 
@@ -246,12 +257,12 @@ public partial class Home : Window
     {
         var menu = MenuEntry("连接上一步", submenu: true, glyph: graph ? "back" : null);
         var branch = EdBranch(task, db.tasks);
-        var choices = PreviousChoices(task.prev, t => CanConnect(task, t, branch));
-        FillPicker(owner, menu, "连接上一步", choices, task.prev, id => ConnectPrevious(task, id));
-        if (task.prev != "") AddMenu(menu, "解除关联", () => ConnectPrevious(task, ""), false, second);
+        var choices = PreviousChoices(task.prev, task.p, t => CanConnect(task, t, branch));
+        FillPicker(owner, menu, "连接上一步", choices, task.prev, id => ConnectPrevious(owner, task, id));
+        if (task.prev != "") AddMenu(menu, "解除关联", () => ConnectPrevious(owner, task, ""), false, second);
         if (menu.Items.Count == 0) {
             string message = task.done != "" ? "暂无可选的已完成任务" :
-                DailyTasks.Active(task) ? "暂无同日的每日任务" : "同项目中暂无可选任务";
+                DailyTasks.Active(task) ? "暂无同日的每日任务" : "暂无可选任务";
             var empty = MenuEntry(message, fg: quiet);
             empty.IsEnabled = false;
             menu.Items.Add(empty);
@@ -259,14 +270,19 @@ public partial class Home : Window
         return menu;
     }
 
-    void ConnectPrevious(Todo task, string id)
+    void ConnectPrevious(Window owner, Todo task, string id)
     {
         if (task.prev == id || !db.tasks.Contains(task)) return;
         Todo parent = null;
-        if (id != "" && (!index.TryGetValue(id, out parent) || !CanConnect(task, parent, EdBranch(task, db.tasks)))) return;
+        var branch = id == "" ? null : EdBranch(task, db.tasks);
+        if (id != "" && (!index.TryGetValue(id, out parent) || !CanConnect(task, parent, branch))) return;
+        bool moving = parent != null && task.p != parent.p;
+        if (moving && !ConfirmProjectMove(owner, task, ProjectName(parent.p), branch.Count - 1)) return;
         task.prev = id;
+        if (moving) SetBranchProject(task, branch, parent.p);
         SaveRefresh(task.id);
-        if (work == null) Flash(parent == null ? "已解除关联" : "上一步 · " + EdShort(parent.name, 16));
+        if (work == null) Flash(moving ? "已加入「" + EdShort(ProjectName(task.p), 18) + "」" :
+            parent == null ? "已解除关联" : "上一步 · " + EdShort(parent.name, 16));
     }
 
     bool ConfirmProjectMove(Window owner, Todo task, string destination, int following)
@@ -308,7 +324,7 @@ public partial class Home : Window
         var planTime = Input(task.planTime, "计划时间", 5);
         var dueTime = Input(task.dueTime, "截止时间", 5);
         deadline.TextChanged += (s,e) => { if (deadline.Text == "") dueTime.Clear(); };
-        var projectLabel = Txt(ProjectName(pid), 13);
+        var projectLabel = Txt("", 13);
         var prevLabel = Txt("", 13);
         var warning = Para("", 12, alert);
         warning.Visibility = Visibility.Collapsed;
@@ -316,7 +332,10 @@ public partial class Home : Window
         HashSet<string> descendants = null;
         Func<HashSet<string>> branch = () => descendants ?? (descendants = EdBranch(task, db.tasks));
         Action updatePrevious = () => {
-            var p = previous == "" ? null : db.tasks.FirstOrDefault(t => t.id == previous);
+            Todo p;
+            if (index.TryGetValue(previous, out p)) pid = p.p;
+            projectLabel.Text = ProjectName(pid);
+            projectLabel.ToolTip = projectLabel.Text;
             prevLabel.Text = p == null ? "未连接" : p.name;
             prevLabel.ToolTip = p == null ? null : p.name;
         };
@@ -328,7 +347,6 @@ public partial class Home : Window
             EdPick(w, section, "选择项目", choices, pid, id => {
                 if (id == pid) return;
                 pid = id;
-                projectLabel.Text = ProjectName(pid);
                 previous = pid == task.p ? task.prev : "";
                 updatePrevious();
             });
@@ -336,7 +354,7 @@ public partial class Home : Window
         before = EdSelector(prevLabel, () => {
             var excluded = branch();
             var none = new KeyValuePair<string, string>("", previous == "" ? "未连接" : "解除关联");
-            var choices = new[] { none }.Concat(PreviousChoices(previous, t => ValidPrevious(task, t, pid, excluded)));
+            var choices = new[] { none }.Concat(PreviousChoices(previous, pid, t => ValidPrevious(task, t, excluded)));
             EdPick(w, before, "选择上一步", choices, previous, id => { previous = id; updatePrevious(); });
         });
         flag = IconBtn("flag", "标记为重要", () => {
@@ -381,9 +399,9 @@ public partial class Home : Window
                 warn("设置截止时间时，请同时填写截止日期。"); deadline.Focus(); return;
             }
             if (previous != "") {
-                var b = db.tasks.FirstOrDefault(t => t.id == previous);
-                if (b == null || !ValidPrevious(task, b, pid, branch())) {
-                    warn("请选择同项目中有效的上一步。");
+                Todo b;
+                if (!index.TryGetValue(previous, out b) || b.p != pid || !ValidPrevious(task, b, branch())) {
+                    warn("请重新选择有效的上一步。");
                     return;
                 }
             }
