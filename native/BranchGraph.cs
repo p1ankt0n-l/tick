@@ -17,11 +17,14 @@ public sealed class BranchGraph : Grid
     private readonly Surface surface;
     private readonly Button progress, scale;
     private readonly Brush card, line, text, hover, accent;
+    internal Action<Todo,Todo> Link;
+    internal Action<Todo,ItemsControl> ManageLinks;
+    internal void Highlight(IEnumerable<string> ids){surface.Highlight(ids);}
     internal Func<Todo, MenuItem> PreviousMenu { get; set; }
 
     public BranchGraph(Db data, string projectId, bool isDark, Action<Todo> edit,
                        Action<Todo> addNext, Action<Todo> toggle,
-                       Action<Todo> addPeer = null, Action addRoot = null, string focusId = null)
+                       Action<Todo> addPeer = null, Action addRoot = null, string focusId = null, Dictionary<string,Camera> views=null)
     {
         Style = null;
         ClipToBounds = true;
@@ -39,13 +42,14 @@ public sealed class BranchGraph : Grid
         };
         progress = Tool("展开进展", "切换节点下方的每日进展", () => surface.ShowNotes(!surface.Notes));
         scale = Tool("1×", "恢复原始大小", () => surface.SetZoom(1));
+        tools.Children.Add(Tool("展开分支", "展开所有折叠步骤", ()=>surface.Expand()));
         tools.Children.Add(progress);
         tools.Children.Add(Tool("−", "缩小", () => surface.SetZoom(surface.Zoom / 1.2)));
         tools.Children.Add(scale);
         tools.Children.Add(Tool("＋", "放大", () => surface.SetZoom(surface.Zoom * 1.2)));
         tools.Children.Add(Tool("适应窗口", "显示整个项目", () => Fit()));
         Children.Add(tools);
-        surface = new Surface(data, projectId ?? "", isDark, this, edit, addNext, toggle, addPeer, addRoot, focusId);
+        surface = new Surface(data, projectId ?? "", isDark, this, edit, addNext, toggle, addPeer, addRoot, focusId,views);
         SetRow(surface, 1);
         Children.Add(surface);
         surface.Rebuild();
@@ -96,7 +100,10 @@ public sealed class BranchGraph : Grid
         internal double Right { get { return X + W; } }
         internal double Center { get { return Y + H / 2; } }
         internal bool Done { get { return Task != null && !String.IsNullOrEmpty(Task.done); } }
-        internal bool Waiting { get { return Parent != null && Parent.Task != null && !Parent.Done; } }
+        internal List<Item> Others;
+        internal bool Folded, Visible;
+        internal bool Waiting { get { return (Parent != null && Parent.Task != null && !Parent.Done) ||
+            (Others!=null&&Others.Any(p=>!p.Done)); } }
         internal bool Carried;
         internal DrawingGroup Drawing;
         internal Geometry Link;
@@ -104,10 +111,11 @@ public sealed class BranchGraph : Grid
 
     // Editing a task may replace the whole graph. Keep only the last camera
     // values for this open database, never the view or any of its callbacks.
-    private sealed class Camera
+    public sealed class Camera
     {
-        internal double X, Y, Zoom = 1;
-        internal bool Notes, Touched, Fit, Positioned;
+        public double X, Y, Zoom = 1;
+        public bool Notes, Touched, Fit, Positioned;
+        public List<string> Folded=new List<string>();
     }
 
     private static readonly ConditionalWeakTable<Db, Dictionary<string, Camera>> Cameras =
@@ -133,7 +141,15 @@ public sealed class BranchGraph : Grid
         private bool moved, touched, fitMode;
         private Point down, origin;
         private Item pointed, pressed;
-        private Item focusItem;
+        private Item focusItem, dropTarget;
+        private Point dragPoint;
+        private HashSet<string> highlighted=new HashSet<string>();
+        private readonly System.Windows.Threading.DispatcherTimer fade=new System.Windows.Threading.DispatcherTimer{Interval=TimeSpan.FromSeconds(1.8)};
+        internal void Highlight(IEnumerable<string> ids){
+            highlighted=new HashSet<string>(ids);
+            fade.Stop();fade.Start();InvalidateVisual();
+        }
+        internal void Expand(){camera.Folded.Clear();Rebuild();}
         private string pendingFocusId;
         private int part, pressedPart;
         private string cachedTip;
@@ -142,7 +158,7 @@ public sealed class BranchGraph : Grid
 
         internal Surface(Db db, string projectId, bool dark, BranchGraph graph,
                          Action<Todo> onEdit, Action<Todo> onAdd, Action<Todo> onToggle,
-                         Action<Todo> onPeer, Action onRoot, string focusId)
+                         Action<Todo> onPeer, Action onRoot, string focusId, Dictionary<string,Camera> views)
         {
             data = db;
             project = projectId;
@@ -153,9 +169,9 @@ public sealed class BranchGraph : Grid
             addRoot = onRoot;
             toggle = onToggle;
             pendingFocusId = focusId;
-            var states = Cameras.GetOrCreateValue(db);
+            var states = views ?? Cameras.GetOrCreateValue(db);
             Camera saved;
-            if (!states.TryGetValue(project, out saved)) states[project] = saved = new Camera();
+            if (!states.TryGetValue(project, out saved)||saved==null||saved.Zoom<=0||saved.Folded==null) states[project] = saved = new Camera();
             camera = saved;
             x = saved.X; y = saved.Y;
             Zoom = saved.Zoom;
@@ -202,7 +218,8 @@ public sealed class BranchGraph : Grid
                 Position();
             };
             SizeChanged += delegate { Position(); };
-            Unloaded += delegate { CloseChoices(); };
+            fade.Tick+=delegate{fade.Stop();highlighted.Clear();InvalidateVisual();};
+            Unloaded += delegate { fade.Stop();CloseChoices(); };
         }
 
         private static Pen Stroke(Brush color, double thickness)
@@ -252,9 +269,27 @@ public sealed class BranchGraph : Grid
                 if (!lookup.TryGetValue(n.Task.prev ?? "", out parent)) parent = root;
                 parent.Children.Add(n);
                 n.Parent = parent;
+                foreach(var key in n.Task.also) {
+                    Item other;
+                    if(!lookup.TryGetValue(key,out other))continue;
+                    if(n.Others==null)n.Others=new List<Item>();
+                    n.Others.Add(other);
+                }
+            }
+            var folded=new HashSet<string>(camera.Folded);
+            if(focusItem!=null){
+                for(var ancestor=focusItem.Parent;ancestor!=null&&ancestor.Task!=null;ancestor=ancestor.Parent)
+                    folded.Remove(ancestor.Task.id);
+                camera.Folded=folded.ToList();
             }
             items.Add(root);
-            for (int i = 0; i < items.Count; ++i) items.AddRange(items[i].Children);
+            for (int i = 0; i < items.Count; ++i) {
+                var node=items[i];node.Visible=true;
+                if(node.Task!=null&&node.Children.Count!=0&&folded.Contains(node.Task.id)){
+                    node.Folded=true;node.Children.Clear();
+                }
+                items.AddRange(node.Children);
+            }
             for (int i = items.Count - 1; i >= 0; --i) {
                 var n = items[i];
                 double h = -Between;
@@ -287,7 +322,7 @@ public sealed class BranchGraph : Grid
         {
             if (ActualWidth < 1 || ActualHeight < 1 || items.Count == 0) return;
             if (fitMode || (!touched && !(focusItem != null && camera.Positioned))) {
-                Zoom = fitMode ? FitRatio() : Math.Max(.78, FitRatio());
+                Zoom = fitMode ? FitRatio() : Math.Max(.68, FitRatio());
                 x = 20;
                 y = (ActualHeight - extentH * Zoom) / 2;
                 // With many independent branches start near the first task.
@@ -408,6 +443,8 @@ public sealed class BranchGraph : Grid
                     string status = n.Done ? "已完成" : n.Waiting ? "等待上一步" :
                         (t.logs != null && t.logs.Count > 0 ? "进行中" : "待办");
                     if (n.Carried) status = status == "待办" ? "顺延" : "顺延 · " + status;
+                    if(n.Folded)status+=" · 已折叠";
+                    if(n.Others!=null)status+=" · "+(n.Others.Count+1)+" 项前置";
                     string time = n.Done ? t.CompletedTime(t.done) : t.planTime;
                     string detail = status + "   " + Todo.Stamp(Day(n.Done ? t.done : t.plan), time.Length > 5 ? time.Substring(0, 5) : time);
                     if (n.Entries == null && t.logs != null && t.logs.Count > 0)
@@ -484,6 +521,23 @@ public sealed class BranchGraph : Grid
             dc.DrawGeometry(null, n.Done ? completedConnector : connector, n.Link);
         }
 
+        void DrawExtra(DrawingContext dc,Item n,Rect view){
+            if(n.Others==null)return;
+            foreach(var parent in n.Others){
+                if(!parent.Visible||Math.Max(parent.Center,n.Center)<view.Top||Math.Min(parent.Center,n.Center)>view.Bottom)continue;
+                bool forward=parent.Right<n.X;
+                double start=parent.Right, end=forward?n.X:n.Right;
+                double bend=forward?(start+end)/2:Math.Max(start,end)+36;
+                var curve=new StreamGeometry();
+                using(var g=curve.Open()){
+                    g.BeginFigure(new Point(start,parent.Center),false,false);
+                    g.BezierTo(new Point(bend,parent.Center),new Point(bend,n.Center),new Point(end,n.Center),true,false);
+                }
+                dc.DrawGeometry(null,parent.Done?completedConnector:focus,curve);
+                dc.DrawEllipse(owner.accent,null,new Point(end,n.Center),3,3);
+            }
+        }
+
         protected override void OnRender(DrawingContext dc)
         {
             base.OnRender(dc);
@@ -502,7 +556,9 @@ public sealed class BranchGraph : Grid
             dc.DrawRectangle(dots, null, new Rect(RenderSize));
             var visible = new Rect(-x / Zoom, -y / Zoom, ActualWidth / Zoom, ActualHeight / Zoom);
             dc.PushTransform(new MatrixTransform(Zoom, 0, 0, Zoom, x, y));
-            foreach (var n in items) Connect(dc, n, visible);
+            foreach (var n in items){ Connect(dc,n,visible);DrawExtra(dc,n,visible); }
+            if(moved&&pressed!=null)
+                dc.DrawLine(focus,new Point(pressed.Right,pressed.Center),dragPoint);
             foreach (var n in items) {
                 if (n.Right + 15 < visible.Left || n.X > visible.Right ||
                     n.Y + n.H < visible.Top || n.Y > visible.Bottom) continue;
@@ -514,6 +570,8 @@ public sealed class BranchGraph : Grid
                 if (n.Drawing == null) n.Drawing = Card(n);
                 dc.PushTransform(new TranslateTransform(n.X, n.Y));
                 dc.DrawDrawing(n.Drawing);
+                if(n==dropTarget||(n.Task!=null&&highlighted.Contains(n.Task.id)))
+                    dc.DrawRoundedRectangle(null,focus,new Rect(-3,-3,n.W+6,n.H+6),13,13);
                 if (n == pointed && !moved) {
                     if (part == 1) dc.DrawEllipse(null, focus, new Point(23, 27), 9, 9);
                     else if (part == 2) DrawAdd(dc, n, true);
@@ -556,8 +614,9 @@ public sealed class BranchGraph : Grid
                 else if (part == 2) tip = node.Task == null ? "添加顶级任务" :
                     owner.PreviousMenu != null ? "添加同级任务、添加下一步或连接上一步" :
                     addPeer == null ? "添加下一步" : addNext == null ? "添加同级任务" : "添加同级任务或添加下一步";
-                else tip = node.Task.name;
+                else tip = node.Task.name+"  ·  拖到后续任务上建立连接";
             }
+            if(node==null&&!moved)tip="双击添加任务，拖动空白处平移，拖动卡片连接下一步";
             if (tip != cachedTip) {
                 cachedTip = tip;
                 ToolTip = tip == null ? null : new ToolTip {
@@ -640,6 +699,11 @@ public sealed class BranchGraph : Grid
             Choice(menu, n.Task, "添加同级任务", "M2 8H5V3H9 M5 8V13H9 M12 3H15 M12 13H15", addPeer);
             Choice(menu, n.Task, "添加下一步", "M2 8H15 M10 3L15 8L10 13", addNext);
             if (owner.PreviousMenu != null) menu.Items.Add(owner.PreviousMenu(n.Task));
+            if(owner.ManageLinks!=null)owner.ManageLinks(n.Task,menu);
+            if(n.Children.Count>0||n.Folded)
+                Choice(menu,n.Task,n.Folded?"展开后续步骤":"折叠后续步骤","M2 5L8 11L14 5",t=>{
+                    if(n.Folded)camera.Folded.Remove(t.id);else camera.Folded.Add(t.id);
+                });
             menu.Closed += delegate { if (choices == menu) choices = null; };
             choices = menu;
             menu.IsOpen = true;
@@ -652,6 +716,9 @@ public sealed class BranchGraph : Grid
             down = e.GetPosition(this);
             origin = new Point(x, y);
             pressed = Pick(down, out pressedPart);
+            if(e.ClickCount==2&&pressed==null&&addRoot!=null){
+                e.Handled=true;addRoot();return;
+            }
             moved = false;
             CaptureMouse();
             e.Handled = true;
@@ -669,6 +736,13 @@ public sealed class BranchGraph : Grid
             }
             if (!moved && (now - down).Length < 4) return;
             moved = true;
+            if(pressed!=null&&pressed.Task!=null&&Zoom>=.26&&owner.Link!=null&&pressedPart!=1){
+                int region;
+                dropTarget=Pick(now,out region);
+                if(dropTarget==pressed||dropTarget!=null&&dropTarget.Task==null)dropTarget=null;
+                dragPoint=new Point((now.X-x)/Zoom,(now.Y-y)/Zoom);
+                InvalidateVisual();return;
+            }
             touched = true;
             fitMode = false;
             Hover(null, 0);
@@ -684,10 +758,16 @@ public sealed class BranchGraph : Grid
             int area;
             var hit = Pick(now, out area);
             bool click = IsMouseCaptured && !moved && hit != null && hit == pressed && area == pressedPart;
+            var source=pressed;
+            var target=dropTarget;
+            bool connect=IsMouseCaptured&&moved&&target!=null&&target==hit&&source!=null;
+            dropTarget=null;
             ReleaseMouseCapture();
             moved = false;
             pressed = null;
             e.Handled = true;
+            InvalidateVisual();
+            if(connect){owner.Link(source.Task,target.Task);return;}
             if (!click) return;
             if (Zoom < .26) { ZoomAt(.9, now); return; }
             Hover(null, 0);
@@ -701,6 +781,11 @@ public sealed class BranchGraph : Grid
                 if (callback != null) callback(hit.Task);
             }
             if (IsLoaded) Rebuild();
+        }
+
+        protected override void OnLostMouseCapture(MouseEventArgs e){
+            base.OnLostMouseCapture(e);
+            moved=false;pressed=dropTarget=null;InvalidateVisual();
         }
 
         protected override void OnMouseLeave(MouseEventArgs e)
@@ -729,6 +814,7 @@ public sealed class BranchGraph : Grid
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
+            if(e.Key==Key.Escape&&IsMouseCaptured){ReleaseMouseCapture();e.Handled=true;return;}
             if (e.Key == Key.Home) { Fit(); e.Handled = true; return; }
             if (e.Key == Key.Add || e.Key == Key.OemPlus) { SetZoom(Zoom * 1.2); e.Handled = true; return; }
             if (e.Key == Key.Subtract || e.Key == Key.OemMinus) { SetZoom(Zoom / 1.2); e.Handled = true; return; }

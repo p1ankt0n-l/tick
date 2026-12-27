@@ -12,14 +12,15 @@ public partial class Home : Window
     bool ConfirmDeleteTask(Window owner, Todo task, Point? origin = null)
     {
         if (!db.tasks.Contains(task)) return false;
-        var next = db.tasks.Where(t => t.prev == task.id).ToList();
+        var next = db.tasks.Where(t => t.Depends(task.id)).ToList();
         string question = "确定删除「" + EdShort(task.name, 64) + "」吗？";
         if (task.logs.Count > 0) question += "\n同时删除 " + task.logs.Count + " 条进展记录。";
         if (task.dailyDone.Count > 0) question += "\n已保存的每日打卡记录也会被删除。";
         if (next.Count > 0)
             question += task.prev == "" ? "\n后续步骤会保留，解除对该任务的依赖。" : "\n后续步骤会保留，并接到原来的上一步。";
         if (!Ask(owner, "删除任务", question, origin)) return false;
-        foreach (var child in next) child.prev = task.prev;
+        foreach (var child in next)
+            child.SetParents(child.Parents().SelectMany(id=>id==task.id?task.Parents():new[]{id}));
         db.tasks.Remove(task);
         return true;
     }
@@ -40,8 +41,8 @@ public partial class Home : Window
     {
         if (source == null) return;
         string plan = String.CompareOrdinal(source.plan,today)<0 ? today : source.plan;
-        var task = new Todo { p=source.p, plan=plan, prev=source.prev };
-        if(source.prev!="" && DailyTasks.Active(index[source.prev]))DailyTasks.Enable(task,plan,today);
+        var task = new Todo { p=source.p, plan=plan, prev=source.prev, also=new List<string>(source.also) };
+        if(source.prev!="" && DailyTasks.Active(index[source.prev]))DailyTasks.Follow(task,index[source.prev],today);
         EdTask(owner,task,true,false,source);
     }
 
@@ -51,7 +52,7 @@ public partial class Home : Window
         string start = Key(DateTime.Today);
         if (String.CompareOrdinal(start, prev.plan) < 0) start = prev.plan;
         var task=new Todo { p = prev.p, prev = prev.id, plan = start };
-        if(DailyTasks.Active(prev))DailyTasks.Enable(task,start,Key(DateTime.Today));
+        if(DailyTasks.Active(prev))DailyTasks.Follow(task,prev,Key(DateTime.Today));
         EdTask(owner,task,true,true);
     }
 
@@ -208,14 +209,13 @@ public partial class Home : Window
         }
     }
 
-    static HashSet<string> EdBranch(Todo task, IEnumerable<Todo> tasks)
+    HashSet<string> EdBranch(Todo task)
     {
-        var children = tasks.ToLookup(t => t.prev);
         var ids = new HashSet<string> { task.id };
-        var queue = new Queue<string>();
-        queue.Enqueue(task.id);
+        var queue = new Queue<Todo>();
+        queue.Enqueue(task);
         while (queue.Count != 0) {
-            foreach (var t in children[queue.Dequeue()]) if (ids.Add(t.id)) queue.Enqueue(t.id);
+            foreach (var child in ChildrenOf(queue.Dequeue())) if (ids.Add(child.id)) queue.Enqueue(child);
         }
         return ids;
     }
@@ -230,8 +230,7 @@ public partial class Home : Window
     static bool CanConnect(Todo task, Todo parent, HashSet<string> branch)
     {
         return ValidPrevious(task, parent, branch) &&
-               DailyTasks.Active(task) == DailyTasks.Active(parent) &&
-               (!DailyTasks.Active(task) || task.plan == parent.plan);
+               DailyTasks.SameRule(task,parent);
     }
 
     KeyValuePair<string, string> PreviousChoice(Todo t)
@@ -256,13 +255,13 @@ public partial class Home : Window
     MenuItem PreviousMenu(Window owner, Todo task, bool graph = false)
     {
         var menu = MenuEntry("连接上一步", submenu: true, glyph: graph ? "back" : null);
-        var branch = EdBranch(task, db.tasks);
+        var branch = EdBranch(task);
         var choices = PreviousChoices(task.prev, task.p, t => CanConnect(task, t, branch));
         FillPicker(owner, menu, "连接上一步", choices, task.prev, id => ConnectPrevious(owner, task, id));
         if (task.prev != "") AddMenu(menu, "解除关联", () => ConnectPrevious(owner, task, ""), false, second);
         if (menu.Items.Count == 0) {
             string message = task.done != "" ? "暂无可选的已完成任务" :
-                DailyTasks.Active(task) ? "暂无同日的每日任务" : "暂无可选任务";
+                DailyTasks.Active(task) ? "暂无同日且周期一致的任务" : "暂无可选任务";
             var empty = MenuEntry(message, fg: quiet);
             empty.IsEnabled = false;
             menu.Items.Add(empty);
@@ -274,10 +273,12 @@ public partial class Home : Window
     {
         if (task.prev == id || !db.tasks.Contains(task)) return;
         Todo parent = null;
-        var branch = id == "" ? null : EdBranch(task, db.tasks);
+        var branch = id == "" ? null : EdBranch(task);
         if (id != "" && (!index.TryGetValue(id, out parent) || !CanConnect(task, parent, branch))) return;
         bool moving = parent != null && task.p != parent.p;
         if (moving && !ConfirmProjectMove(owner, task, ProjectName(parent.p), branch.Count - 1)) return;
+        if(moving||id=="")task.also.Clear();
+        else task.also.Remove(id);
         task.prev = id;
         if (moving) SetBranchProject(task, branch, parent.p);
         SaveRefresh(task.id);
@@ -291,11 +292,13 @@ public partial class Home : Window
         string message = "将「" + EdShort(task.name, 40) + "」移到「" + EdShort(destination, 40) + "」。";
         if (task.prev != "") message += "\n将解除与上一步「" + EdShort(index[task.prev].name, 40) + "」的关联。";
         if (following > 0) message += "\n" + following + " 个后续步骤也会一起移动。";
+        if(task.also.Count!=0||following>0)message+="\n与原项目中其他任务的跨项目关联也会解除。";
         return Ask(owner, "移动任务", message);
     }
 
     void SetBranchProject(Todo task, HashSet<string> branch, string pid)
     {
+        DetachExternal(task,branch);
         foreach (var id in branch) index[id].p = pid;
         PlaceWithProject(task, branch);
     }
@@ -303,9 +306,9 @@ public partial class Home : Window
     bool MoveTaskToProject(Window owner, Todo task, string pid, string destination)
     {
         if (task.p == pid || !db.tasks.Contains(task)) return false;
-        var branch = EdBranch(task, db.tasks);
+        var branch = EdBranch(task);
         if (!ConfirmProjectMove(owner, task, destination, branch.Count - 1)) return false;
-        task.prev = "";
+        task.prev = "";task.also.Clear();
         SetBranchProject(task, branch, pid);
         if (work == null) Flash("已加入「" + EdShort(destination, 18) + "」");
         return true;
@@ -316,6 +319,8 @@ public partial class Home : Window
         var w = Sheet(owner, create ? (peer!=null ? "添加同级任务" : following ? "添加下一步" : "添加任务") : "任务详情", 446, create ? 468 : 647);
         if(owner==this||owner==work)Near(w,AtPointer());
         bool every=DailyTasks.Active(task),wasPinned=!create&&PinnedDaily(task);
+        string cycle=task.cycle;
+        int everyDays=task.every;
         string pid = task.p, previous = task.prev, originalPrevious = task.prev;
         bool star = task.star, changed = false, next = false;
         var name = Input(task.name, "任务名称", Math.Max(180, task.name.Length));
@@ -330,20 +335,25 @@ public partial class Home : Window
         warning.Visibility = Visibility.Collapsed;
         Action<string> warn = msg => { warning.Text = msg; warning.Visibility = Visibility.Visible; };
         HashSet<string> descendants = null;
-        Func<HashSet<string>> branch = () => descendants ?? (descendants = EdBranch(task, db.tasks));
+        Func<HashSet<string>> branch = () => descendants ?? (descendants = EdBranch(task));
+        Action reflect=null;
         Action updatePrevious = () => {
             Todo p;
             if (index.TryGetValue(previous, out p)) pid = p.p;
             projectLabel.Text = ProjectName(pid);
             projectLabel.ToolTip = projectLabel.Text;
-            prevLabel.Text = p == null ? "未连接" : p.name;
-            prevLabel.ToolTip = p == null ? null : p.name;
+            int additional=previous==""||pid!=task.p?0:task.also.Count(id=>id!=previous);
+            prevLabel.Text = p == null ? "未连接" : (additional>0?"共 "+(additional+1)+" 项 · ":"")+p.name;
+            prevLabel.ToolTip = p==null?null:p.name+(additional==0?"":"\n"+String.Join("\n",task.also.Where(id=>id!=previous).Select(id=>index[id].name)));
+            if(p!=null&&reflect!=null&&DailyTasks.Active(p)){
+                every=true;cycle=p.cycle;everyDays=p.every;planned.Text=p.plan;reflect();
+            }
         };
         updatePrevious();
 
         Button section = null, before = null, flag = null;
         section = EdSelector(projectLabel, () => {
-            var choices = db.projects.Select(p => new KeyValuePair<string, string>(p.id, p.name));
+            var choices = db.projects.Where(p=>!p.archived||p.id==pid).Select(p => new KeyValuePair<string, string>(p.id, p.name));
             EdPick(w, section, "选择项目", choices, pid, id => {
                 if (id == pid) return;
                 pid = id;
@@ -378,10 +388,22 @@ public partial class Home : Window
         dueTime.TextChanged+=(s,e)=>showReminder();
         showReminder();controls.Children.Add(reminderRow);
         var repeatSlot=new Border();
-        Action reflect=null;
         reflect=()=>{
             var toggle=Switch("每日任务",every,()=>{every=!every;reflect();},false);
-            repeatSlot.Child=Line(Row(Glyph("repeat",16,every?sky:second),Space(7),Txt("每日任务",13),Space(8),Txt("每天自动重置",12,quiet)),toggle);
+            var label=every?DailyTasks.Label(cycle,everyDays):"不重复";
+            Button picker=null;
+            picker=Cmd(label,()=>{
+                var m=MenuShell();
+                Action<string,int> set=(rule,n)=>{cycle=rule;everyDays=n;every=true;reflect();};
+                foreach(var kind in new[]{"daily","weekdays","weekly","monthly"}){
+                    var rule=kind;
+                    AddMenu(m,DailyTasks.Label(rule,1),()=>set(rule,1),every&&cycle==rule);
+                }
+                AddMenu(m,"自定义间隔…",()=>RepeatInterval(w,everyDays,n=>set("interval",n)),every&&cycle=="interval");
+                AddMenu(m,"不重复",()=>{every=false;reflect();},!every);
+                Pop(m,picker);
+            },"down",sky,selected,13,30,10);
+            repeatSlot.Child=Line(Row(Glyph("repeat",16,every?sky:second),Space(7),Txt("重复"),Space(10),picker),toggle);
         };
         reflect();repeatSlot.Margin=Top(10);controls.Children.Add(repeatSlot);
         var panel = new DockPanel { Margin = new Thickness(20, 16, 20, 18) };
@@ -409,36 +431,45 @@ public partial class Home : Window
             string dailyStart=String.CompareOrdinal(start,now)<0?now:start;
             bool parentDaily=previous!="" && DailyTasks.Active(index[previous]);
             bool linked=!create&&(task.prev!=""||branch().Count>1);
-            bool dailyChange=every!=DailyTasks.Active(task);
+            bool dailyChange=every!=DailyTasks.Active(task)||(every&&(task.cycle!=cycle||task.every!=everyDays));
             bool changeChain=linked&&dailyChange&&previous==task.prev;
             if(previous!=""&&!changeChain&&parentDaily!=every){
                 warn("请把前后步骤设为相同的重复方式，或先解除关联。");return;
             }
-            if(parentDaily&&every&&index[previous].plan!=dailyStart){
-                warn("请与上一步使用相同的计划日期。");return;
+            if(parentDaily&&every&&!changeChain&&(index[previous].plan!=dailyStart||cycle!=index[previous].cycle||everyDays!=index[previous].every)){
+                warn("请与上一步使用相同的计划日期和重复周期。");return;
             }
             if(linked&&!changeChain&&dailyChange&&branch().Count>1){
-                warn("请先保存上一步的修改，再调整每日重复。");return;
+                warn("请先保存上一步的修改，再调整重复周期。");return;
             }
             if(linked&&every&&!dailyChange&&branch().Count>1&&task.plan!=dailyStart){
-                warn("请保留这组每日步骤的共同计划日期。");return;
+                warn("请保留这组重复步骤的共同计划日期。");return;
+            }
+            if(parentDaily&&previous!=originalPrevious&&pid==task.p&&
+               task.also.Any(id=>id!=previous&&!DailyTasks.SameRule(index[id],index[previous]))){
+                warn("其他上一步的周期不同，请先移除不匹配的关联。");return;
             }
             bool moving = !create && task.p != pid;
             if (moving && !ConfirmProjectMove(w, task, ProjectName(pid), branch().Count - 1)) return;
-            if(changeChain&&!ChangeDaily(w,task,every,start))return;
+            if(changeChain&&!ChangeDaily(w,task,every,start,cycle,everyDays))return;
+            if(!create&&!every&&!dailyChange&&task.plan!=start)ShiftFollowing(w,task,start,branch());
             if(every){
-                if(!DailyTasks.Active(task)||task.plan!=dailyStart)
-                    DailyTasks.Enable(task,dailyStart,now);
+                if(!changeChain){
+                    if(parentDaily&&(create||previous!=originalPrevious)) DailyTasks.Follow(task,index[previous],now);
+                    else if(!DailyTasks.Active(task)||task.plan!=dailyStart||dailyChange)
+                        DailyTasks.Enable(task,dailyStart,now,cycle,everyDays);
+                }
                 start=task.plan;
             }else if(DailyTasks.Active(task))DailyTasks.Disable(task,now);
             task.name = name.Text.Trim();
             task.plan = start;
-            if(task.due!=end || task.dueTime!=by || task.remindMinutes!=reminder)task.reminded=false;
+            if(task.due!=end || task.dueTime!=by || task.remindMinutes!=reminder){task.reminded=false;task.snooze="";}
             task.remindMinutes=by==""?Todo.UseDefault:reminder;
             task.due = end;
             task.planTime = at;
             task.dueTime = by;
             task.star = star;
+            if(previous==""||pid!=task.p)task.also.Clear();else task.also.Remove(previous);
             task.prev = previous;
             if (create) {
                 task.MarkCreated(DateTime.Now);
@@ -514,7 +545,7 @@ public partial class Home : Window
         w.Loaded += (s, e) => { if (create) name.Focus(); };
         Dialogue(w);
         if (changed) {
-            SaveRefresh(create || task.prev != originalPrevious ? task.id : null);
+            SaveRefresh(db.tasks.Contains(task) ? task.id : null);
             if(!wasPinned&&PinnedDaily(task)&&owner==this&&!folded)scroll.ScrollToTop();
             if (next) AddNext(owner, task);
         }

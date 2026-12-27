@@ -706,6 +706,7 @@ public partial class Home {
             await TestProjectMenu();
             await TestPreviousMenu();
             TestTaskTimes();
+            TestUpgrade();
             TestProjectPlacement();
             TestTreeAndDaily();
             await TestPeerActions();

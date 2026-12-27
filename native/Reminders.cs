@@ -102,11 +102,19 @@ public partial class Home : Window
         noticeMinute = minute;
         DrawReminders(now);
         if (ready.Count > 0) {
-            foreach(var task in ready) task.reminded=true;
-            store.Save(db);
+            foreach(var task in ready){task.reminded=true;task.snooze="";}
+            SaveState(false);
         }
     }
 
+    void Snooze(Todo item,DateTime now,int minutes){
+        if(!db.tasks.Contains(item)||item.done!="")return;
+        item.snooze=now.AddMinutes(minutes).ToString("yyyy-MM-dd HH:mm:ss",CultureInfo.InvariantCulture);
+        item.reminded=false;notices.Remove(item);SaveState(false);
+        if(reminderWindow!=null){
+            if(notices.Count==0)reminderWindow.Close();else DrawReminders(now);
+        }
+    }
     void DrawReminders(DateTime now)
     {
         if(reminderWindow==null) {
@@ -140,7 +148,17 @@ public partial class Home : Window
                 Wake();if(db.tasks.Contains(task))Edit(this,task);
             },"查看任务",60,soft);
             entry.HorizontalContentAlignment=HorizontalAlignment.Stretch;
-            entry.Padding=T(10);entry.Margin=Top(6);list.Children.Add(entry);
+            entry.Padding=T(10);entry.Margin=Top(6);
+            Button later=null;
+            later=IconBtn("bell","稍后提醒",()=>{
+                var menu=MenuShell();
+                foreach(int n in new[]{10,30}){
+                    int delay=n;
+                    AddMenu(menu,n+" 分钟后提醒",()=>Snooze(task,DateTime.Now,delay));
+                }
+                Pop(menu,later);
+            },sky,16,32);
+            list.Children.Add(Line(null,later,entry));
         }
         var rows=Scroll(list);
         rows.MaxHeight=Math.Min(275,SystemParameters.WorkArea.Height/2);

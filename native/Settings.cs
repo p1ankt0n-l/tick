@@ -229,6 +229,11 @@ public partial class Home : Window
             themes,
             SettingRow("任务字号",SettingIcon("M3 19L9 4 15 19M5 14H13M15 9H22 M18.5 9V19"),sizeControl),
             SettingRule(),
+            SettingRow("专注视图",Glyph("list",17,second),Switch("专注视图",prefs.FocusMode,()=>prefs.FocusMode=!prefs.FocusMode),"重要任务优先，折叠等待和已完成的任务"),
+            SettingRow("今日进度",Glyph("chart",17,second),Switch("今日进度",prefs.ShowProgress,()=>prefs.ShowProgress=!prefs.ShowProgress)),
+            SettingRow("项目色点",Glyph("flag",17,second),Switch("项目色点",prefs.ProjectDots,()=>prefs.ProjectDots=!prefs.ProjectDots)),
+            SettingRow("自动归档",Glyph("tray",17,second),ArchivePicker(),"已完成的普通任务可在清单历史中检索"),
+            SettingRule(),
             SettingRow("默认项目",Glyph("list",17,second),DefaultProjectPicker()),
             SettingRow("截止提醒",Glyph("bell",17,second),
                 ReminderPicker(w,prefs.ReminderMinutes,value=>{prefs.ReminderMinutes=value;SavePrefs();},false),
@@ -242,6 +247,9 @@ public partial class Home : Window
             SettingRule(),
             SettingRow("本地数据",SettingIcon("M3 7L6 3.5H18L21 7V19Q21 21 19 21H5Q3 21 3 19Z M3 8H21M9 12H15"),
                 files,"保留最近 14 个备份日的记录"),
+            SettingRule(),
+            SettingRow("多设备同步",Glyph("repeat",17,second),SyncPicker(),syncStatus??(String.IsNullOrEmpty(prefs.SyncFolder)?"已关闭 · 仅在本机保存":"已启用 · 每分钟检查")),
+            SettingRow("恢复数据",Glyph("back",17,second),Cmd("查看备份",Recovery,null,sky,selected,13,31,10),"恢复前会保留当前数据"),
             SettingRule(),
             SettingRow("自动更新",Glyph("repeat",17,second),Switch("自动更新",prefs.AutoUpdate,()=>{
                 prefs.AutoUpdate=!prefs.AutoUpdate;

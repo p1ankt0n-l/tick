@@ -34,10 +34,7 @@ public partial class Home : Window
     static bool RvDaily(Todo task, string key)
     {
         if (DailyTasks.Active(task)) return DailyTasks.Scheduled(task, key);
-        foreach (var interval in task.dailyRanges)
-            if (String.CompareOrdinal(key, interval.from) >= 0 &&
-                String.CompareOrdinal(key, interval.until) <= 0) return true;
-        return false;
+        return DailyTasks.Historical(task,key);
     }
 
     // A single pass over the task store for either a month grid or a review.
@@ -204,7 +201,7 @@ public partial class Home : Window
         var edit = Cmd(weekly ? RvShort(day) + "随记" : list[0].HasNote ? "编辑随记" : "写随记",
             () => Daily(w, day), "pen", sky, null, 13, 32, 8);
         if (weekly) edit.ToolTip = RvLabel(day);
-        var totals = Line(summary, edit);
+        var totals = Line(summary, Row(Cmd("项目周报",()=>ShowReport(w,day),"chart",sky),Space(8),edit));
         totals.Margin = new Thickness(2, 12, 0, 8);
         DockAt(page, totals, Dock.Top);
         if (weekly)
@@ -289,7 +286,7 @@ public partial class Home : Window
                 if (DailyTasks.Completed(t, d.Key))
                 {
                     string time = t.CompletedTime(d.Key);
-                    yield return RvRow("check", daily ? "完成 · 每日" : "完成",
+                    yield return RvRow("check", daily ? "完成 · 重复" : "完成",
                         t.name, (time == "" ? "" : time + "   ") + ProjectName(t.p), () => Edit(w, t), depth: depth);
                     continue;
                 }
@@ -298,8 +295,8 @@ public partial class Home : Window
                 if (carried)
                     tag = t.due == d.Key ? "顺延 · 截止" : "顺延";
                 else if (daily)
-                    tag = d.Date < DateTime.Today ? "每日 · 未完成" :
-                          d.Date == DateTime.Today ? "每日 · 待办" : "每日 · 计划";
+                    tag = d.Date < DateTime.Today ? "重复 · 未完成" :
+                          d.Date == DateTime.Today ? "重复 · 待办" : "重复 · 计划";
                 else
                 {
                     tag = t.due == d.Key ? "截止" : t.plan == d.Key ? "计划" : "顺延";
@@ -348,7 +345,7 @@ public partial class Home : Window
             if (!d.Populated) continue;
             if (weekly) text.AppendLine().AppendLine(RvLabel(d.Date));
             foreach (Todo t in d.Done)
-                text.AppendLine(Todo.Stamp(RvDaily(t, d.Key) ? "完成 · 每日" : "完成", t.CompletedTime(d.Key)) + "  " +
+                text.AppendLine(Todo.Stamp(RvDaily(t, d.Key) ? "完成 · 重复" : "完成", t.CompletedTime(d.Key)) + "  " +
                     (projects.ContainsKey(t.p) ? "【" + projects[t.p] + "】" : "") + t.name);
             foreach (var pair in d.Logs)
                 text.AppendLine("进展  " + pair.Key.name + "  ·  " + pair.Value.text);

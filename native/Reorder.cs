@@ -261,7 +261,7 @@ public partial class Home : Window {
         int original=db.tasks.IndexOf(st.Source);
         ReorderEntry(st.Source,st.Target,st.After);
         if(original==db.tasks.IndexOf(st.Source))return false;
-        store.Save(db);
+        dayRowsDirty=true;SaveState();
 
         // If the last visible branch straddles a page, moving it changes
         // which rows belong on this page. Refresh just that list.

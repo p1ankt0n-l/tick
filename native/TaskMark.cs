@@ -6,7 +6,11 @@ using System.Windows.Media;
 // independently rounded layout slots inside a small DPI-scaled target.
 internal sealed class TaskMark : FrameworkElement {
     readonly Brush ring, blue, glyph, cutout;
-    readonly bool done, blocked;
+    bool done, blocked;
+    internal void Update(bool completed,bool waiting){
+        if(done==completed&&blocked==waiting)return;
+        done=completed;blocked=waiting;InvalidateVisual();
+    }
     internal TaskMark(bool done, bool blocked, Brush ring, Brush blue, Brush glyph, Brush paper) {
         this.done=done; this.blocked=blocked; this.ring=ring; this.blue=blue;
         this.glyph=glyph; cutout=paper;

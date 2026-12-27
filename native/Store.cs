@@ -11,7 +11,7 @@ using System.Web.Script.Serialization;
 // used by the first desktop release. No DateTime/UTC conversion on import.
 public sealed class Db
 {
-    public int version = 1;
+    public int version = 2;
     public string defaultProject = "";
     public List<Project> projects = new List<Project>();
     public List<Todo> tasks = new List<Todo>();
@@ -33,6 +33,15 @@ public sealed class Db
         return changed;
     }
 
+    // Prior revisions are immutable once handed to the writer and undo history.
+    internal Db Replacing(int at, Todo changed)
+    {
+        var copy = (Db)MemberwiseClone();
+        copy.tasks = new List<Todo>(tasks);
+        copy.tasks[at] = changed.Copy();
+        return copy;
+    }
+
     internal Db Snapshot()
     {
         var copy = (Db)MemberwiseClone();
@@ -47,7 +56,7 @@ public sealed class Project
 {
     public string id = Guid.NewGuid().ToString("N"), name = "";
     public int color;
-    public bool sample;
+    public bool sample, archived;
     internal Project Copy() { return (Project)MemberwiseClone(); }
 }
 
@@ -66,6 +75,30 @@ public sealed class Todo
     public List<LogItem> logs = new List<LogItem>();
     // One task remains one row. A completed day is recorded independently of
     // done, which is the transient status displayed in the current task list.
+    public List<string> also = new List<string>();
+    public string cycle = "daily", snooze = "";
+    public int every = 1, monthDay;
+    internal bool CompatibleSeries(Todo other) {
+        if (dailyFrom==""||other.dailyFrom=="") return dailyFrom==other.dailyFrom;
+        if(plan!=other.plan||cycle!=other.cycle||every!=other.every)return false;
+        if(cycle=="monthly")return monthDay==other.monthDay;
+        if(cycle=="weekly"||cycle=="interval"){
+            var start=DateTime.ParseExact(dailyFrom,"yyyy-MM-dd",CultureInfo.InvariantCulture);
+            var second=DateTime.ParseExact(other.dailyFrom,"yyyy-MM-dd",CultureInfo.InvariantCulture);
+            return (start-second).Days%(cycle=="weekly"?7:every)==0;
+        }
+        return true;
+    }
+    internal bool Depends(string key) { return prev == key || also.Contains(key); }
+    internal IEnumerable<string> Parents() {
+        if (prev != "") yield return prev;
+        foreach (string key in also) yield return key;
+    }
+    internal void SetParents(IEnumerable<string> keys) {
+        var ids = keys.Where(k=>!String.IsNullOrEmpty(k)).Distinct().ToList();
+        prev = ids.FirstOrDefault() ?? "";
+        also = ids.Skip(1).ToList();
+    }
     public string dailyFrom = "", dailyUntil = "";
     public List<string> dailyDone = new List<string>();
     public List<DailyRange> dailyRanges = new List<DailyRange>();
@@ -84,7 +117,9 @@ public sealed class Todo
     internal bool ReminderDue(DateTime now, int defaultMinutes)
     {
         int lead = remindMinutes == UseDefault ? defaultMinutes : remindMinutes;
-        if (lead < 0 || reminded || dueTime == "" || done != "") return false;
+        if (dueTime == "" || done != "") return false;
+        if (snooze != "") return String.CompareOrdinal(now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), snooze) >= 0;
+        if (lead < 0 || reminded) return false;
         DateTime deadline;
         if (!DateTime.TryParseExact(due + " " + dueTime, "yyyy-MM-dd HH:mm",
             CultureInfo.InvariantCulture, DateTimeStyles.None, out deadline)) return false;
@@ -100,6 +135,7 @@ public sealed class Todo
     {
         var copy = (Todo)MemberwiseClone();
         copy.logs = logs.ConvertAll(l => l.Copy());
+        copy.also = new List<string>(also);
         copy.dailyDone = new List<string>(dailyDone);
         copy.completionTimes = new Dictionary<string, string>(completionTimes);
         copy.dailyRanges = new List<DailyRange>(dailyRanges);
@@ -111,7 +147,8 @@ public sealed class Todo
 // Value type so snapshots never share mutable history with the UI.
 public struct DailyRange
 {
-    public string from, until;
+    public string from, until, cycle;
+    public int every, monthDay;
 }
 
 public sealed class LogItem
@@ -168,9 +205,15 @@ public sealed class Store : IDisposable
             CultureInfo.InvariantCulture, DateTimeStyles.None, out result), "任务时刻无效。");
     }
 
+    static void CheckCycle(string rule, int every)
+    {
+        Require((rule == "daily" || rule == "weekdays" || rule == "weekly" ||
+                 rule == "monthly" || rule == "interval") && every >= 1 && every <= 3650, "重复周期无效。");
+    }
+
     static void Validate(Db data)
     {
-        Require(data != null && data.version == 1 && data.notes != null && data.tasks != null
+        Require(data != null && data.version == 2 && data.notes != null && data.tasks != null
             && data.projects != null, "Tick 数据格式不正确。");
         var ids = new HashSet<string>();
         var dates = new HashSet<string>();
@@ -197,6 +240,15 @@ public sealed class Store : IDisposable
             if (t.planTime != "") Clock(t.planTime, false);
             if (t.dueTime != "") { Require(t.due != "", "截止时间缺少日期。"); Clock(t.dueTime, false); }
             Require(t.remindMinutes >= Todo.UseDefault && t.remindMinutes <= Todo.MaxLead, "提醒时间无效。");
+            CheckCycle(t.cycle,t.every);
+            Require(t.cycle!="monthly"||(t.monthDay>=1&&t.monthDay<=31),"每月重复日无效。");
+            Require(t.also != null && (t.also.Count == 0 || (t.prev != "" && !t.also.Contains(t.prev)
+                && t.also.Distinct().Count() == t.also.Count)), "上一步缺失或重复。");
+            if (t.snooze != "") {
+                DateTime later;
+                Require(t.dueTime != "" && DateTime.TryParseExact(t.snooze, "yyyy-MM-dd HH:mm:ss",
+                    CultureInfo.InvariantCulture,DateTimeStyles.None,out later), "稍后提醒时间无效。");
+            }
             Require(t.dailyDone != null && t.dailyRanges != null, "每日任务记录无效。");
             if (t.dailyFrom != "") Date(dates, t.dailyFrom);
             if (t.dailyUntil != "")
@@ -207,6 +259,8 @@ public sealed class Store : IDisposable
             }
             foreach (var range in t.dailyRanges)
             {
+                Require(range.cycle!="monthly"||(range.monthDay>=1&&range.monthDay<=31),"历史重复日无效。");
+                CheckCycle(range.cycle ?? "daily", range.every == 0 ? 1 : range.every);
                 Date(dates, range.from);
                 Date(dates, range.until);
                 Require(String.CompareOrdinal(range.from, range.until) <= 0, "每日任务历史时段无效。");
@@ -233,26 +287,27 @@ public sealed class Store : IDisposable
                 Date(dates, l.date);
             }
         }
-        // Each task has at most one predecessor. Colour the chain iteratively
-        // to bound work to O(tasks) even for deep, reverse-ordered imports.
-        var visited = new HashSet<string>();
-        var chain = new HashSet<string>();
-        foreach (Todo start in data.tasks)
-        {
-            var t = start;
-            while (t.prev != "" && !visited.Contains(t.id))
-            {
-                Require(chain.Add(t.id), "前后步骤形成了循环。");
+        // Remove leaves iteratively. Shared predecessors and very deep chains are safe.
+        var incoming = new Dictionary<string,int>();
+        foreach (var t in data.tasks) {
+            if (t.prev == "") continue;
+            foreach (var id in t.Parents()) {
                 Todo parent;
-                Require(tasks.TryGetValue(t.prev, out parent) && parent.p == t.p, "前一步缺失或不属于同一个项目。");
-                // A step may join the recurring sequence on a later date.
-                // Only the current instance day needs to match its predecessor.
-                Require((t.dailyFrom != "") == (parent.dailyFrom != ""), "前后步骤需要一起设为每日任务或普通任务。");
-                Require(t.dailyFrom == "" || t.plan == parent.plan, "每日任务的前后步骤需要安排在同一天。");
+                Require(tasks.TryGetValue(id ?? "", out parent), "前一步缺失。");
+                Require(parent.p == t.p, "前后步骤必须属于同一个项目。");
+                Require(t.CompatibleSeries(parent),"前后步骤的计划日期或重复周期不一致。");
                 Require(t.done == "" || parent.done != "", "已完成任务的前一步尚未完成。");
-                t = parent;
+                int n; incoming.TryGetValue(id,out n); incoming[id]=n+1;
             }
-            if (chain.Count > 0) { visited.UnionWith(chain); chain.Clear(); }
+        }
+        if (incoming.Count > 0) {
+            var ready = new Queue<Todo>(data.tasks.Where(t=>!incoming.ContainsKey(t.id)));
+            int seen=0;
+            while (ready.Count>0) {
+                var t=ready.Dequeue(); seen++;
+                if(t.prev!="") foreach(var id in t.Parents()) if(--incoming[id]==0)ready.Enqueue(tasks[id]);
+            }
+            Require(seen==data.tasks.Count, "前后步骤形成了循环。");
         }
         foreach (var note in data.notes) { Date(dates, note.Key); Require(note.Value != null, "每日随记无效。"); }
     }
@@ -282,7 +337,7 @@ public sealed class Store : IDisposable
         catch (ArgumentException e) { throw new InvalidDataException("备份内容无法解析。", e); }
         catch (InvalidOperationException e) { throw new InvalidDataException("备份格式不受支持。", e); }
         int version = Field<int>(root, "version");
-        if (version != 1) throw new InvalidDataException("不支持此版本的Tick 数据。");
+        if (version != 1 && version != 2) throw new InvalidDataException("不支持此版本的Tick 数据。");
         Db db = new Db();
         if (root.ContainsKey("defaultProject")) db.defaultProject = Field<string>(root, "defaultProject");
         foreach (object item in Field<object[]>(root, "projects"))
@@ -290,6 +345,7 @@ public sealed class Store : IDisposable
             var p = Obj(item);
             db.projects.Add(new Project {
                 id = Field<string>(p, "id"), name = Field<string>(p, "name"), color = Field<int>(p, "color"),
+                archived = p.ContainsKey("archived") && Field<bool>(p,"archived"),
                 sample = p.ContainsKey("sample") && Field<bool>(p, "sample")
             });
         }
@@ -306,10 +362,18 @@ public sealed class Store : IDisposable
                 dueTime = raw.ContainsKey("dueTime") ? Field<string>(raw, "dueTime") : "",
                 remindMinutes = raw.ContainsKey("remindMinutes") ? Field<int>(raw, "remindMinutes") : Todo.UseDefault,
                 reminded = raw.ContainsKey("reminded") && Field<bool>(raw, "reminded"),
+                cycle = raw.ContainsKey("cycle") ? Field<string>(raw,"cycle") : "daily",
+                monthDay = raw.ContainsKey("monthDay") ? Field<int>(raw,"monthDay") : 0,
+                every = raw.ContainsKey("every") ? Field<int>(raw,"every") : 1,
+                snooze = raw.ContainsKey("snooze") ? Field<string>(raw,"snooze") : "",
                 star = Field<bool>(raw, "star"),
                 dailyFrom = raw.ContainsKey("dailyFrom") ? Field<string>(raw, "dailyFrom") : "",
                 dailyUntil = raw.ContainsKey("dailyUntil") ? Field<string>(raw, "dailyUntil") : ""
             };
+            if (raw.ContainsKey("also"))
+                foreach(var key in Field<object[]>(raw,"also")) {
+                    Require(key is string, "上一步编号无效。"); task.also.Add((string)key);
+                }
             if (raw.ContainsKey("completionTimes"))
                 foreach (var pair in Field<Dictionary<string, object>>(raw, "completionTimes"))
                     task.completionTimes.Add(pair.Key, pair.Value as string);
@@ -329,7 +393,10 @@ public sealed class Store : IDisposable
                 {
                     var range = Obj(pair);
                     task.dailyRanges.Add(new DailyRange {
-                        from = Field<string>(range, "from"), until = Field<string>(range, "until")
+                        from = Field<string>(range, "from"), until = Field<string>(range, "until"),
+                        cycle = range.ContainsKey("cycle") && range["cycle"]!=null ? Field<string>(range,"cycle") : "daily",
+                        monthDay = range.ContainsKey("monthDay") ? Field<int>(range,"monthDay") : 0,
+                        every = range.ContainsKey("every") ? Field<int>(range,"every") : 1
                     });
                 }
             }
@@ -439,12 +506,14 @@ public sealed class Store : IDisposable
     public void Save(Db db)
     {
         if (db == null) throw new ArgumentNullException("db");
+        SaveSnapshot(db.Snapshot());
+    }
+
+    internal void SaveSnapshot(Db snapshot)
+    {
         lock (gate)
         {
             if (closed) throw new ObjectDisposedException("Store");
-            // The UI is free to mutate its lists after Save returns. Strings
-            // are immutable; only containers and records need copying.
-            var snapshot = db.Snapshot();
             // Keep the latest two complete revisions during bursts. Both files
             // (tasks and tasks.previous) must reflect the last two user edits.
             if (pending.Count == 2) pending.Dequeue();

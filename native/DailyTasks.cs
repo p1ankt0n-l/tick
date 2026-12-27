@@ -23,12 +23,62 @@ public static class DailyTasks
             (until == "" || String.CompareOrdinal(day, until) <= 0);
     }
 
+    static DateTime Date(string key) { return DateTime.ParseExact(key,"yyyy-MM-dd",CultureInfo.InvariantCulture); }
+    static string Key(DateTime d) { return d.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture); }
+    public static string Next(string from, string today, string cycle, int every, int monthDay=0)
+    {
+        string key = String.CompareOrdinal(from,today)>0 ? from : today;
+        if (cycle == "daily" || String.IsNullOrEmpty(cycle)) return key;
+        DateTime d=Date(key), start=Date(from);
+        if(cycle=="weekdays") {
+            if(d.DayOfWeek==DayOfWeek.Saturday)d=d.AddDays(2);
+            if(d.DayOfWeek==DayOfWeek.Sunday)d=d.AddDays(1);
+        } else if(cycle=="monthly") {
+            int target=monthDay==0?start.Day:monthDay;
+            if(d.Day>target)d=d.AddMonths(1);
+            d=new DateTime(d.Year,d.Month,Math.Min(target,DateTime.DaysInMonth(d.Year,d.Month)));
+        } else {
+            int step=cycle=="weekly"?7:Math.Max(1,every);
+            d=d.AddDays((step-(d-start).Days%step)%step);
+        }
+        return Key(d);
+    }
+
+    static bool Occurs(string day,string from,string until,string cycle,int every,int monthDay)
+    {
+        if(!InRange(day,from,until))return false;
+        if(String.IsNullOrEmpty(cycle)||cycle=="daily")return true;
+        var d=Date(day);
+        if(cycle=="weekdays")return d.DayOfWeek!=DayOfWeek.Sunday&&d.DayOfWeek!=DayOfWeek.Saturday;
+        var start=Date(from);
+        if(cycle=="monthly")return d.Day==Math.Min(monthDay==0?start.Day:monthDay,DateTime.DaysInMonth(d.Year,d.Month));
+        return (d-start).Days%(cycle=="weekly"?7:Math.Max(1,every))==0;
+    }
+    internal static bool Historical(Todo t,string day) {
+        foreach(var r in t.dailyRanges)
+            if(Occurs(day,r.from,r.until,r.cycle,r.every,r.monthDay))return true;
+        return false;
+    }
+    internal static bool SameRule(Todo a, Todo b) {
+        return a.CompatibleSeries(b);
+    }
+    public static string Label(string cycle,int every) {
+        switch(cycle) {
+            case "weekly":return "每周";
+            case "weekdays":return "工作日";
+            case "monthly":return "每月";
+            case "interval":return "每 "+every+" 天";
+            default:return "每日";
+        }
+    }
+    internal static void Follow(Todo task, Todo parent, string today) {
+        // Join at the next occurrence without inventing any earlier check-ins.
+        Enable(task,parent.plan,today,parent.cycle,parent.every,parent.monthDay);
+    }
+
     public static bool Scheduled(Todo t, string day)
     {
-        if (Active(t) ? InRange(day, t.dailyFrom, t.dailyUntil) : t.plan == day) return true;
-        foreach (var period in t.dailyRanges)
-            if (InRange(day, period.from, period.until)) return true;
-        return false;
+        return (Active(t) ? Occurs(day,t.dailyFrom,t.dailyUntil,t.cycle,t.every,t.monthDay) : t.plan==day) || Historical(t,day);
     }
 
     public static bool Completed(Todo t, string day)
@@ -56,15 +106,17 @@ public static class DailyTasks
                 .AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             if (t.dailyUntil != "" && String.CompareOrdinal(t.dailyUntil, through) < 0)
                 through = t.dailyUntil;
-            t.dailyRanges.Add(new DailyRange { from = t.dailyFrom, until = through });
+            t.dailyRanges.Add(new DailyRange { from = t.dailyFrom, until = through, cycle=t.cycle, every=t.every, monthDay=t.monthDay });
         }
         t.dailyFrom = t.dailyUntil = "";
     }
 
-    public static void Enable(Todo t, string from, string today)
+    public static void Enable(Todo t, string from, string today, string cycle="daily", int every=1, int monthDay=0)
     {
         if (String.IsNullOrEmpty(from)) from = today;
-        if (Active(t) && t.dailyFrom != from) CloseRange(t, today);
+        if (Active(t) && (t.dailyFrom != from || t.cycle!=cycle || t.every!=every)) CloseRange(t, today);
+        t.cycle=cycle; t.every=every;
+        t.monthDay=cycle=="monthly"?(monthDay==0?Date(from).Day:monthDay):0;
         Remember(t, t.done);
         t.dailyFrom = from;
         t.dailyUntil = "";
@@ -80,6 +132,7 @@ public static class DailyTasks
         t.plan = String.CompareOrdinal(t.dailyFrom, today) > 0 ? t.dailyFrom : today;
         t.done = t.plan == today && Completed(t, today) ? today : "";
         CloseRange(t, today);
+        t.cycle="daily";t.every=1;t.monthDay=0;
     }
 
     public static void Toggle(Todo t, string today)
@@ -92,7 +145,7 @@ public static class DailyTasks
         if (Active(t))
         {
             Refresh(t, today);
-            if (Active(t) && !InRange(today, t.dailyFrom, t.dailyUntil)) return;
+            if (Active(t) && !Occurs(today, t.dailyFrom, t.dailyUntil,t.cycle,t.every,t.monthDay)) return;
         }
         if (t.done != "")
         {
@@ -104,6 +157,7 @@ public static class DailyTasks
         }
         else
         {
+            t.snooze = "";
             t.done = today;
             t.completionTimes[today] = now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
             if (Active(t)) Remember(t, today);
@@ -119,7 +173,7 @@ public static class DailyTasks
             return true;
         }
         bool updated = Remember(t, t.done);
-        string plan = String.CompareOrdinal(t.dailyFrom, today) > 0 ? t.dailyFrom : today;
+        string plan = Next(t.dailyFrom,today,t.cycle,t.every,t.monthDay);
         string done = plan == today && Completed(t, today) ? today : "";
         if (t.plan == plan && t.done == done) return updated;
         t.plan = plan;

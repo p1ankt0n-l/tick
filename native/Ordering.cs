@@ -92,6 +92,7 @@ public partial class Home {
         int end=EndOfBranch(start);
         if(after)dest=EndOfBranch(dest);
         if(dest>=start&&dest<=end)return;
+        dayRowsDirty=true;
         var moved=db.tasks.GetRange(start,end-start);
         db.tasks.RemoveRange(start,moved.Count);
         if(dest>end)dest-=moved.Count;
@@ -100,24 +101,28 @@ public partial class Home {
     // Schedule all linked steps as one series so that yesterday's state never
     // releases a step in a newly started day.
     List<Todo> Related(Todo t){
-        var root=t;
-        while(root.prev!=""&&index.ContainsKey(root.prev))root=index[root.prev];
-        var ids=EdBranch(root,db.tasks);
+        var ids=new HashSet<string>{t.id};
+        var pending=new Queue<Todo>();pending.Enqueue(t);
+        while(pending.Count!=0){
+            var item=pending.Dequeue();
+            foreach(var id in item.Parents())if(ids.Add(id))pending.Enqueue(index[id]);
+            foreach(var child in ChildrenOf(item))if(ids.Add(child.id))pending.Enqueue(child);
+        }
         return db.tasks.Where(x=>ids.Contains(x.id)).ToList();
     }
-    bool ChangeDaily(System.Windows.Window owner,Todo t,bool on,string plan){
-        if(DailyTasks.Active(t)==on)return true;
+    bool ChangeDaily(System.Windows.Window owner,Todo t,bool on,string plan,string cycle="daily",int every=1){
+        if(DailyTasks.Active(t)==on&&(!on||(cycle==t.cycle&&every==t.every)))return true;
         var linked=Related(t);
         if(on && linked.Any(x=>x!=t&&x.plan!=plan)){
             Ask(owner,"每日任务","前后步骤的计划日期不同。请先将它们安排在同一天，再设为每日任务。");
             return false;
         }
-        if(linked.Count>1&&!Ask(owner,on?"每天重复这组步骤":"停止每天重复",
-            "关联的 "+linked.Count+" 个步骤将一起"+(on?"设为每日任务。":"停止每日重复，之前的完成记录会保留。")))return false;
+        if(linked.Count>1&&!Ask(owner,on?"重复这组步骤":"停止重复",
+            "关联的 "+linked.Count+" 个步骤将一起"+(on?"设为"+DailyTasks.Label(cycle,every)+"重复。":"停止重复，之前的完成记录会保留。")))return false;
         string key=Key(DateTime.Today);
         string begin=String.CompareOrdinal(plan,key)<0?key:plan;
         foreach(var item in linked){
-            if(on)DailyTasks.Enable(item,begin,key);
+            if(on)DailyTasks.Enable(item,begin,key,cycle,every);
             else DailyTasks.Disable(item,key);
         }
         return true;

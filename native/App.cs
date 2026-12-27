@@ -11,7 +11,7 @@ using System.Web.Script.Serialization;
 using System.Threading;
 using Microsoft.Win32;
 using Forms = System.Windows.Forms;
-[assembly:AssemblyVersion("2.5.1.0")]
+[assembly:AssemblyVersion("3.0.0.0")]
 [assembly:AssemblyProduct("Tick")]
 [assembly:System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 [assembly:AssemblyTitle("Tick")]
@@ -22,7 +22,10 @@ public class Prefs {
     public int QuickAdd=0;
     public int ReminderMinutes=15;
     public double X=double.NaN,Y=double.NaN,W=284,H=339;
-    public string Side="";
+    public string Side="",LastProject="",SyncFolder="",SyncHead="";
+    public bool FocusMode,ProjectDots,ShowProgress=true;
+    public int ArchiveDays=30;
+    public Dictionary<string,BranchGraph.Camera> Views=new Dictionary<string,BranchGraph.Camera>();
 }
 public static class App {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int RegisterWindowMessage(string message);
@@ -91,9 +94,14 @@ public partial class Home : Window {
     static string Key(DateTime d){return d.ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);}
     internal Home(Store storage){
         store=storage;db=storage.Load();
+        var source=App.FileAt("tasks.json");
+        var backup=App.FileAt("before-v3.json");
+        if(File.Exists(source)&&!File.Exists(backup))File.Copy(source,backup);
         bool migrated=db.EnsureDefaultProject();
         if(DailyTasks.Roll(db,today)||migrated)store.Save(db);
         LoadPrefs();
+        prefs.Views=prefs.Views??new Dictionary<string,BranchGraph.Camera>();
+        PreviewKeyDown+=UndoKey;
         prefs.TaskSize=Math.Max(12,Math.Min(20,prefs.TaskSize));
         if(prefs.ReminderMinutes<Todo.ReminderOff||prefs.ReminderMinutes>Todo.MaxLead)prefs.ReminderMinutes=15;
         Title="Tick";FontFamily=Face;FontSize=BodySize;
@@ -110,7 +118,7 @@ public partial class Home : Window {
 #if CHECK
         Topmost=false;Opacity=0;
 #endif
-        Index();Palette();Build();
+        Index();RememberInitial();Palette();Build();
         SourceInitialized+=(s,e)=>{
             mainHandle=new WindowInteropHelper(this).Handle;
             HwndSource.FromHwnd(mainHandle).AddHook(Receive);
@@ -133,12 +141,13 @@ public partial class Home : Window {
         periodic.Interval=TimeSpan.FromSeconds(5);
         periodic.Tick+=(s,e)=>{
 #if !CHECK
+            PollSync();
             if(prefs.AutoUpdate&&DateTime.UtcNow>=nextCheck)CheckUpdates(false);
 #endif
             if(store.LastError!=null&&hint=="")Flash("保存失败，请检查磁盘空间");
             if(today!=Key(DateTime.Today)){
                 today=Key(DateTime.Today);
-                if(DailyTasks.Roll(db,today))store.Save(db);
+                if(DailyTasks.Roll(db,today))SaveState(false);
                 Index();RepaintList();RefreshWork();
             }
 #if !CHECK
@@ -216,9 +225,26 @@ public partial class Home : Window {
         try{File.WriteAllText(App.FileAt("native.json"),new JavaScriptSerializer().Serialize(prefs));}
         catch{Flash("无法保存窗口设置");}
     }
-    void Index(){index=new Dictionary<string,Todo>();foreach(var t in db.tasks)index[t.id]=t;ArrangeSteps();}
+    void Index(){
+        dayRowsDirty=true;locatedTask=null;
+        index=new Dictionary<string,Todo>(db.tasks.Count);
+        childrenById.Clear();
+        projectById.Clear();
+        foreach(var p in db.projects)projectById[p.id]=p;
+        foreach(var t in db.tasks){
+            index[t.id]=t;
+            if(t.prev=="")continue;
+            foreach(var parent in t.Parents()){
+                List<Todo> next;
+                if(!childrenById.TryGetValue(parent,out next))childrenById[parent]=next=new List<Todo>();
+                next.Add(t);
+            }
+        }
+        ArrangeSteps();
+    }
     void SaveRefresh(string focusNode=null){
-        DailyTasks.Roll(db,Key(DateTime.Today));Index();store.Save(db);RepaintList();RefreshWork(focusNode);
+        DailyTasks.Roll(db,Key(DateTime.Today));Index();SaveState();RepaintList();RefreshWork(focusNode);
+        if(focusNode!=null)RevealTask(focusNode);
     }
     bool Startup(){
         using(var run=Registry.CurrentUser.OpenSubKey(runKey))return run!=null&&String.Equals(run.GetValue("Daybranch") as string,"\""+Exe+"\" --compact",StringComparison.OrdinalIgnoreCase);
